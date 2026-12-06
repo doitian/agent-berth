@@ -6,6 +6,7 @@ use anyhow::{Context as _, Result};
 
 const APP: &str = "agent-berth";
 const PIPE: &str = "agent-berth";
+pub const LAUNCHD_LABEL: &str = "com.agent-berth.server";
 
 #[derive(Debug, Clone)]
 pub struct Context {
@@ -107,6 +108,13 @@ impl Context {
             .join("systemd")
             .join("user")
             .join("agent-berth.service")
+    }
+
+    pub fn launchd_plist_path(&self) -> PathBuf {
+        self.home
+            .join("Library")
+            .join("LaunchAgents")
+            .join(format!("{LAUNCHD_LABEL}.plist"))
     }
 
     pub fn quote_bin(&self) -> String {

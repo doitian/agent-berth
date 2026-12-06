@@ -59,7 +59,11 @@ pub fn installed(ctx: &AppContext) -> bool {
         let _ = ctx;
         Windows::task_exists()
     }
-    #[cfg(unix)]
+    #[cfg(target_os = "macos")]
+    {
+        ctx.launchd_plist_path().is_file()
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
     {
         ctx.systemd_unit_path().is_file()
     }
@@ -130,12 +134,12 @@ fn remove_backend(ctx: &AppContext) {
     println!("Removed Windows scheduled task {TASK_NAME}");
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "macos")))]
 fn install_backend(ctx: &AppContext) -> Result<bool> {
     install_systemd(ctx)
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "macos")))]
 fn start_backend(_ctx: &AppContext) -> Result<()> {
     let status = Command::new("systemctl")
         .args(["--user", "start", "agent-berth.service"])
@@ -147,14 +151,14 @@ fn start_backend(_ctx: &AppContext) -> Result<()> {
     Ok(())
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "macos")))]
 fn stop_backend(_ctx: &AppContext) {
     let _ = Command::new("systemctl")
         .args(["--user", "stop", "agent-berth.service"])
         .status();
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "macos")))]
 fn restart_backend(_ctx: &AppContext) -> Result<()> {
     let status = Command::new("systemctl")
         .args(["--user", "restart", "agent-berth.service"])
@@ -166,9 +170,60 @@ fn restart_backend(_ctx: &AppContext) -> Result<()> {
     Ok(())
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "macos")))]
 fn remove_backend(ctx: &AppContext) {
     uninstall_systemd(ctx);
+}
+
+#[cfg(target_os = "macos")]
+fn install_backend(ctx: &AppContext) -> Result<bool> {
+    let plist = ctx.launchd_plist_path();
+    if let Some(parent) = plist.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(&plist, launchd_plist(ctx))
+        .with_context(|| format!("write {}", plist.display()))?;
+    // Replace any loaded copy so launchd runs the rewritten file.
+    let _ = launchctl(&["bootout", &launchd_target()]);
+    launchctl(&["bootstrap", &launchd_domain(), &plist.display().to_string()])?;
+    println!("Installed launchd user agent {}", plist.display());
+    Ok(true)
+}
+
+#[cfg(target_os = "macos")]
+fn start_backend(ctx: &AppContext) -> Result<()> {
+    let target = launchd_target();
+    if launchctl(&["kickstart", &target]).is_ok() {
+        return Ok(());
+    }
+    let plist = ctx.launchd_plist_path().display().to_string();
+    launchctl(&["bootstrap", &launchd_domain(), &plist]).context("start launchd user agent")
+}
+
+#[cfg(target_os = "macos")]
+fn stop_backend(_ctx: &AppContext) {
+    let _ = launchctl(&["bootout", &launchd_target()]);
+}
+
+#[cfg(target_os = "macos")]
+fn restart_backend(ctx: &AppContext) -> Result<()> {
+    let target = launchd_target();
+    if launchctl(&["kickstart", "-k", &target]).is_err() {
+        let plist = ctx.launchd_plist_path().display().to_string();
+        launchctl(&["bootstrap", &launchd_domain(), &plist])
+            .context("restart launchd user agent")?;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn remove_backend(ctx: &AppContext) {
+    let _ = launchctl(&["bootout", &launchd_target()]);
+    let plist = ctx.launchd_plist_path();
+    if plist.exists() {
+        let _ = std::fs::remove_file(&plist);
+    }
+    println!("Removed launchd user agent");
 }
 
 #[cfg(windows)]
@@ -320,7 +375,7 @@ switch ($Action) {{
     }
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "macos")))]
 fn install_systemd(ctx: &AppContext) -> Result<bool> {
     let unit = ctx.systemd_unit_path();
     if let Some(parent) = unit.parent() {
@@ -356,7 +411,7 @@ fn install_systemd(ctx: &AppContext) -> Result<bool> {
     Ok(false)
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "macos")))]
 fn uninstall_systemd(ctx: &AppContext) {
     let _ = Command::new("systemctl")
         .args(["--user", "disable", "--now", "agent-berth.service"])
@@ -369,6 +424,72 @@ fn uninstall_systemd(ctx: &AppContext) {
         .args(["--user", "daemon-reload"])
         .status();
     println!("Removed systemd user unit");
+}
+
+#[cfg(target_os = "macos")]
+fn launchd_domain() -> String {
+    format!("gui/{}", unsafe { libc::getuid() })
+}
+
+#[cfg(target_os = "macos")]
+fn launchd_target() -> String {
+    format!("{}/{}", launchd_domain(), crate::paths::LAUNCHD_LABEL)
+}
+
+#[cfg(target_os = "macos")]
+fn launchctl(args: &[&str]) -> Result<()> {
+    let output = Command::new("launchctl")
+        .args(args)
+        .output()
+        .context("launchctl")?;
+    if !output.status.success() {
+        anyhow::bail!(
+            "launchctl {}: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn launchd_plist(ctx: &AppContext) -> String {
+    let exe = xml_escape(&ctx.berth_bin.display().to_string());
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>{label}</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>{exe}</string>
+        <string>server</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <dict>
+        <key>SuccessfulExit</key>
+        <false/>
+    </dict>
+    <key>ThrottleInterval</key>
+    <integer>2</integer>
+</dict>
+</plist>
+"#,
+        label = crate::paths::LAUNCHD_LABEL,
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn xml_escape(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
 }
 
 fn kill_pid(pid: u32) {
@@ -387,3 +508,7 @@ fn kill_pid(pid: u32) {
         }
     }
 }
+
+#[cfg(all(test, target_os = "macos"))]
+#[path = "service_tests.rs"]
+mod tests;

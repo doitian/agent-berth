@@ -56,7 +56,8 @@ agent-berth resume
 
 `setup` installs hooks only for agents that are installed (found on `PATH` or
 with an existing config directory), and registers the server as a user
-service: a systemd user unit on Linux, a Scheduled Task on Windows. Use
+service: a systemd user unit on Linux, a launchd user agent on macOS, a
+Scheduled Task on Windows. Use
 `agent-berth setup --no-service` to install hooks only.
 
 Resuming CLI sessions requires [tmux](https://github.com/tmux/tmux) (or

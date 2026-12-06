@@ -112,7 +112,11 @@ fn service_label() -> &'static str {
     {
         "scheduled task AgentBerth"
     }
-    #[cfg(unix)]
+    #[cfg(target_os = "macos")]
+    {
+        "launchd user agent com.agent-berth.server"
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
     {
         "systemd user unit agent-berth.service"
     }

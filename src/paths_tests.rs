@@ -124,3 +124,13 @@ fn find_executable_resolves_launchable_shims() {
     }
     assert_eq!(find_executable_in("missing", dir.path().as_os_str()), None);
 }
+
+#[test]
+fn launchd_plist_lives_in_user_launch_agents() {
+    let root = Path::new("/tmp/ab");
+    let ctx = Context::for_test(root, Path::new("/bin/agent-berth"));
+    assert_eq!(
+        ctx.launchd_plist_path(),
+        root.join("Library/LaunchAgents/com.agent-berth.server.plist")
+    );
+}

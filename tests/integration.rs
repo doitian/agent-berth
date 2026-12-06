@@ -697,13 +697,12 @@ fn setup_installs_all_hooks_in_disposable_client_homes() {
     // the plugin row reaches the app's own profile too.
     let patch = fs::read_to_string(sandbox.root.path().join("dsh/cordis.patch.yml")).unwrap();
     assert!(patch.contains("name: ./agent-berth/plugin.mjs"));
-    assert!(
-        !sandbox
-            .root
-            .path()
-            .join("config/systemd/user/agent-berth.service")
-            .exists()
-    );
+    for service in [
+        "config/systemd/user/agent-berth.service",
+        "home/Library/LaunchAgents/com.agent-berth.server.plist",
+    ] {
+        assert!(!sandbox.root.path().join(service).exists(), "{service}");
+    }
 }
 
 #[test]
