@@ -2,6 +2,12 @@
 
 All notable changes to this project are documented in this file.
 
+## [4.1.0](https://github.com/doitian/agent-berth/releases/tag/v4.1.0) - 2026-12-06
+
+### Added
+
+- Add launchd service backend for macOS ([28824a5](https://github.com/doitian/agent-berth/commit/28824a5ac17e55b9082b10e65d5288b9382dd3f3))
+
 ## [4.0.0](https://github.com/doitian/agent-berth/releases/tag/v4.0.0) - 2026-10-29
 
 ### Added
