@@ -89,3 +89,12 @@ fn host_of_id_reads_the_pane_id_shape() {
     assert_eq!(Host::of_id("reviewer"), Host::Herdr);
     assert_eq!(Host::of_id("vps/t7"), Host::Herdr);
 }
+
+#[test]
+fn terminal_names_fit_hc_rules_and_leave_suffix_room() {
+    assert_eq!(terminal_name("claude"), "claude");
+    assert_eq!(terminal_name("Claude-Ab12Cd34"), "claude-ab12cd34");
+    assert_eq!(terminal_name("my agent.app"), "my-agent-app");
+    assert_eq!(terminal_name(""), "agent");
+    assert!(terminal_name(&"x".repeat(60)).len() <= 28);
+}

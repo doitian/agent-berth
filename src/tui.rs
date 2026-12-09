@@ -1263,8 +1263,9 @@ pub fn run(ctx: &Context) -> Result<()> {
                     ),
                     Effect::Resume(session) => match resume_session(ctx, &session) {
                         Ok(pane) => {
-                            attach_effect(&mut guard, &mut app, tmux::should_switch(), || {
-                                tmux::attach_pane(&pane)
+                            let keeps_terminal = pane.host == Host::Tmux && tmux::should_switch();
+                            attach_effect(&mut guard, &mut app, keeps_terminal, || {
+                                host::attach(&pane)
                             })
                         }
                         Err(err) => app.message = Some(format!("{err:#}")),
@@ -1381,15 +1382,28 @@ fn resume_session(ctx: &Context, session: &ListedSession) -> Result<Pane> {
         .clone()
         .filter(|cwd| !cwd.is_empty())
         .context("session has no working directory")?;
-    if !tmux::available() {
-        bail!("tmux is required to resume CLI sessions");
-    }
     let cwd = PathBuf::from(cwd);
-    let name = tmux::ensure_session(&cwd)?;
     let window = resume::window_name(session);
-    let pane_id = tmux::spawn_window(&name, &window, &cwd, &session.cmdline, &[])?;
+    let pane_id = match host::for_spawn()? {
+        Host::Tmux => {
+            if !tmux::available() {
+                bail!("tmux is required to resume CLI sessions");
+            }
+            let name = tmux::ensure_session(&cwd)?;
+            tmux::spawn_window(&name, &window, &cwd, &session.cmdline, &[])?
+        }
+        Host::Herdr => {
+            if !crate::herdr::available() {
+                bail!("herdr-core is required to resume CLI sessions");
+            }
+            crate::herdr::spawn(&window, &cwd, &session.cmdline, &[])?
+        }
+    };
     db::mark_resumed(ctx, &session.provider, &session.session_id)?;
-    tmux::find_pane(&pane_id)?.context("resumed pane not found")
+    host::list_panes()
+        .into_iter()
+        .find(|pane| pane.id == pane_id)
+        .context("resumed pane not found")
 }
 
 fn remove_effect(app: &mut App, ctx: &Context, session: &ListedSession) {

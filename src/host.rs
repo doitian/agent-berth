@@ -1,5 +1,5 @@
 //! The terminal hosts that run agent sessions: tmux and herdr-core.
-use anyhow::Result;
+use anyhow::{Result, bail};
 use serde::Serialize;
 
 use crate::herdr;
@@ -30,6 +30,48 @@ impl Host {
             Self::Herdr => "herdr terminal",
         }
     }
+}
+
+/// The host new sessions start in: `AGENT_BERTH_HOST` wins; otherwise the
+/// enclosing host, tmux before herdr so tmux inside an hc terminal keeps
+/// its panes; otherwise tmux.
+pub fn for_spawn() -> Result<Host> {
+    choose(
+        std::env::var("AGENT_BERTH_HOST")
+            .ok()
+            .filter(|value| !value.is_empty())
+            .as_deref(),
+        tmux_inside(),
+        herdr::inside(),
+    )
+}
+
+fn choose(requested: Option<&str>, tmux_inside: bool, herdr_inside: bool) -> Result<Host> {
+    match requested {
+        Some("tmux") => Ok(Host::Tmux),
+        Some("herdr") => Ok(Host::Herdr),
+        Some(other) => bail!("AGENT_BERTH_HOST must be tmux or herdr, not {other:?}"),
+        None if herdr_inside && !tmux_inside => Ok(Host::Herdr),
+        None => Ok(Host::Tmux),
+    }
+}
+
+fn tmux_inside() -> bool {
+    ["TMUX", "TMUX_PANE"]
+        .iter()
+        .any(|key| std::env::var_os(key).is_some_and(|value| !value.is_empty()))
+}
+
+/// `AGENT_BERTH_*` overrides to forward into a new terminal: the host's
+/// server passes its own startup environment to the processes it spawns,
+/// not the caller's. The caller's own delegator is not an override to
+/// forward; `new` names the new session's delegator explicitly.
+pub fn berth_env() -> Vec<(String, String)> {
+    let mut vars: Vec<(String, String)> = std::env::vars()
+        .filter(|(key, _)| key.starts_with("AGENT_BERTH_") && key != crate::paths::DELEGATOR_ENV)
+        .collect();
+    vars.sort();
+    vars
 }
 
 /// Panes of every host that is installed and running, tmux first. A host
@@ -81,3 +123,7 @@ pub fn preview_command() -> String {
         format!("case {{1}} in %*) {tmux};; *) {herdr};; esac")
     }
 }
+
+#[cfg(test)]
+#[path = "host_tests.rs"]
+mod tests;

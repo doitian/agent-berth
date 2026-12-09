@@ -24,6 +24,11 @@ pub fn available() -> bool {
     crate::paths::on_path(BIN)
 }
 
+/// Whether this process runs inside an hc terminal.
+pub fn inside() -> bool {
+    std::env::var_os("HC_TERMINAL_ID").is_some_and(|value| !value.is_empty())
+}
+
 fn socket() -> Option<PathBuf> {
     if let Some(path) = crate::paths::env_path("HC_SOCKET") {
         return Some(path);
@@ -112,6 +117,92 @@ fn parse_list(result: serde_json::Value) -> Result<Vec<Pane>> {
         .filter(|terminal| terminal.state == "live" && !terminal.address.contains('/'))
         .map(Terminal::to_pane)
         .collect())
+}
+
+/// Start `cmd` in a new terminal and return its address. `env` rides on an
+/// `env` wrapper — the CLI has no --env flag and the core's environment is
+/// not the caller's — which execs the program, keeping agent detection on
+/// the foreground process. A taken name gains a numeric suffix.
+pub fn spawn(
+    name: &str,
+    cwd: &std::path::Path,
+    cmd: &[String],
+    env: &[(String, String)],
+) -> Result<String> {
+    let base = terminal_name(name);
+    let mut argv: Vec<String> = vec!["env".into()];
+    argv.extend(
+        crate::host::berth_env()
+            .iter()
+            .map(|(k, v)| format!("{k}={v}")),
+    );
+    argv.extend(env.iter().map(|(k, v)| format!("{k}={v}")));
+    argv.extend(cmd.iter().cloned());
+    for attempt in 0..100 {
+        let name = if attempt == 0 {
+            base.clone()
+        } else {
+            format!("{base}-{attempt}")
+        };
+        let output = command()
+            .args([
+                "run",
+                "--bg",
+                "--json",
+                "--no-parent",
+                "--no-notify",
+                "--cwd",
+            ])
+            .arg(cwd)
+            .args(["--name", &name, "--"])
+            .args(&argv)
+            .output()
+            .context("herdr-core run")?;
+        let text = String::from_utf8_lossy(&output.stdout);
+        if output.status.success() {
+            let value: serde_json::Value =
+                serde_json::from_str(&text).context("herdr-core run result")?;
+            return value["address"]
+                .as_str()
+                .map(str::to_string)
+                .context("herdr-core run reported no terminal address");
+        }
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let error: serde_json::Value = serde_json::from_str(&stderr).unwrap_or_default();
+        if error["error"]["kind"] == "name_taken" {
+            continue;
+        }
+        bail!("herdr-core run failed: {}", stderr.trim());
+    }
+    bail!("herdr-core has no free terminal name like {base:?}")
+}
+
+/// hc names are 1-32 of a-z 0-9 - _; leave room for a collision suffix.
+fn terminal_name(name: &str) -> String {
+    let clean: String = name
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+                ch.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .take(28)
+        .collect();
+    if clean.is_empty() {
+        "agent".into()
+    } else {
+        clean
+    }
+}
+
+/// Attach when a person is watching; scripts only start the terminal.
+pub fn attach_if_interactive(address: &str) -> Result<()> {
+    if std::io::IsTerminal::is_terminal(&std::io::stdout()) {
+        attach(address)?;
+    }
+    Ok(())
 }
 
 pub fn attach(address: &str) -> Result<()> {
