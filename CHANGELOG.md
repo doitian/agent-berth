@@ -2,6 +2,12 @@
 
 All notable changes to this project are documented in this file.
 
+## [4.2.0](https://github.com/doitian/agent-berth/releases/tag/v4.2.0) - 2026-12-09
+
+### Added
+
+- Add herdr-core as a terminal host alongside tmux (#14) ([e402f22](https://github.com/doitian/agent-berth/commit/e402f225b8711382c8ca58bdf0f56e4a506a9992))
+
 ## [4.1.0](https://github.com/doitian/agent-berth/releases/tag/v4.1.0) - 2026-12-06
 
 ### Added
