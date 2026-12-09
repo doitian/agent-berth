@@ -130,8 +130,7 @@ fn main() {
                     if io::BufReader::new(&stream).read_line(&mut line).is_err() {
                         continue;
                     }
-                    let terminals =
-                        fs::read_to_string(&args[2]).unwrap_or_else(|_| "[]".into());
+                    let terminals = fs::read_to_string(&args[2]).unwrap_or_else(|_| "[]".into());
                     let response = format!(
                         "{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{\"terminals\":{terminals},\"hidden_finished\":0,\"machines\":[]}}}}\n"
                     );
