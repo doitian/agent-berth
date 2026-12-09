@@ -596,7 +596,12 @@ impl App {
         self.needs_redraw = true;
         self.panes = panes;
         self.sessions = sessions;
-        sort_sessions(&mut self.sessions, self.sort, self.group);
+        sort_sessions(
+            &mut self.sessions,
+            self.sort,
+            self.group,
+            Some(&self.ctx.codex_home),
+        );
         self.restore_selection(keep);
         if self.has_preview() && self.preview_in_flight.is_none() {
             self.preview_pending_since.get_or_insert_with(Instant::now);
@@ -799,7 +804,12 @@ impl App {
         let keep = self
             .selected_session()
             .map(|session| (session.provider.clone(), session.session_id.clone()));
-        sort_sessions(&mut self.sessions, self.sort, self.group);
+        sort_sessions(
+            &mut self.sessions,
+            self.sort,
+            self.group,
+            Some(&self.ctx.codex_home),
+        );
         self.restore_selection(keep);
     }
 
@@ -1542,7 +1552,7 @@ fn render_list(frame: &mut Frame, app: &App, area: Rect) {
             let group = session_group(session, group_by, now);
             if previous_group.as_ref() != Some(&group) {
                 let label = if group_by == Sort::Directory {
-                    crate::paths::worktree_label(&group)
+                    crate::paths::worktree_label(&group, Some(&app.ctx.codex_home))
                 } else {
                     group.clone()
                 };
@@ -1883,20 +1893,19 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
     }
 }
 
-fn sort_sessions(sessions: &mut [ListedSession], sort: Sort, group: Option<Sort>) {
-    let home = (sort == Sort::Directory)
-        .then(|| crate::paths::home_dir().ok())
-        .flatten();
-    let group_home = (group == Some(Sort::Directory))
-        .then(|| crate::paths::home_dir().ok())
-        .flatten();
+fn sort_sessions(
+    sessions: &mut [ListedSession],
+    sort: Sort,
+    group: Option<Sort>,
+    codex_home: Option<&Path>,
+) {
     sessions.sort_by(|a, b| {
         let group_order = match group {
-            Some(criterion) => compare_sessions(a, b, criterion, group_home.as_deref()),
+            Some(criterion) => compare_sessions(a, b, criterion, codex_home),
             None => std::cmp::Ordering::Equal,
         };
         group_order
-            .then_with(|| compare_sessions(a, b, sort, home.as_deref()))
+            .then_with(|| compare_sessions(a, b, sort, codex_home))
             .then_with(|| b.created_ms.cmp(&a.created_ms))
             .then_with(|| (&a.provider, &a.session_id).cmp(&(&b.provider, &b.session_id)))
     });
@@ -1906,7 +1915,7 @@ fn compare_sessions(
     a: &ListedSession,
     b: &ListedSession,
     criterion: Sort,
-    home: Option<&Path>,
+    codex_home: Option<&Path>,
 ) -> std::cmp::Ordering {
     match criterion {
         Sort::Created => b.created_ms.cmp(&a.created_ms),
@@ -1917,14 +1926,14 @@ fn compare_sessions(
             a.cwd.is_none(),
             a.cwd
                 .as_deref()
-                .map(|dir| crate::paths::worktree_label_with_home(dir, home)),
+                .map(|dir| crate::paths::worktree_label(dir, codex_home)),
             &a.cwd,
         )
             .cmp(&(
                 b.cwd.is_none(),
                 b.cwd
                     .as_deref()
-                    .map(|dir| crate::paths::worktree_label_with_home(dir, home)),
+                    .map(|dir| crate::paths::worktree_label(dir, codex_home)),
                 &b.cwd,
             )),
     }

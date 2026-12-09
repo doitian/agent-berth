@@ -20,7 +20,6 @@ fn quote_path_wraps_spaces() {
 
 #[test]
 fn worktree_label_uses_folder_name_for_plain_directories() {
-    let home = Some(Path::new("/home/me"));
     for (path, expected) in [
         ("/home/me/codebase/agent-berth", "agent-berth"),
         ("/home/me/codebase/agent-berth/", "agent-berth"),
@@ -32,48 +31,90 @@ fn worktree_label_uses_folder_name_for_plain_directories() {
         (r"C:\", "C:"),
         ("", "-"),
     ] {
-        assert_eq!(worktree_label_with_home(path, home), expected, "{path}");
+        assert_eq!(worktree_label(path, None), expected, "{path}");
     }
 }
 
 #[test]
 fn worktree_label_normalizes_sibling_worktrees_folder() {
-    let home = Some(Path::new("/home/me"));
     assert_eq!(
-        worktree_label_with_home("/home/me/codebase/acme-platform.worktrees/feature-x", home),
+        worktree_label("/home/me/codebase/acme-platform.worktrees/feature-x", None),
         "acme-platform (feature-x)"
     );
 }
 
 #[test]
 fn worktree_label_normalizes_central_worktrees_folder() {
-    let home = Some(Path::new("/home/me"));
+    for path in [
+        "/home/me/codebase/worktrees/acme-platform/feature-x",
+        "/home/me/codebase/worktrees/acme-platform/feature-x/src",
+        r"C:\Users\me\codebase\worktrees\acme-platform\feature-x",
+    ] {
+        assert_eq!(
+            worktree_label(path, Some(Path::new("/home/me/.codex"))),
+            "acme-platform (feature-x)",
+            "{path}"
+        );
+    }
+}
+
+#[test]
+fn worktree_label_normalizes_codex_worktrees_folder() {
+    let codex_home = Some(Path::new("/home/me/.codex"));
+    for path in [
+        "/home/me/.codex/worktrees/ab12/acme-platform",
+        "/home/me/.codex/worktrees/ab12/acme-platform/src",
+    ] {
+        assert_eq!(
+            worktree_label(path, codex_home),
+            "acme-platform (ab12)",
+            "{path}"
+        );
+    }
     assert_eq!(
-        worktree_label_with_home("/home/me/.codex/worktrees/ab12/acme-platform", home),
+        worktree_label("/home/me/.codex/worktrees/ab12", codex_home),
+        "ab12"
+    );
+    // A relocated CODEX_HOME still anchors the layout.
+    assert_eq!(
+        worktree_label(
+            "/opt/codex/worktrees/ab12/acme-platform",
+            Some(Path::new("/opt/codex"))
+        ),
         "acme-platform (ab12)"
     );
-    // Without a matching $HOME the folder is treated as nested in a checkout.
+    // Without the codex anchor, a two-level worktrees root reads as central.
     assert_eq!(
-        worktree_label_with_home(
-            "/home/me/.codex/worktrees/ab12/acme-platform",
-            Some(Path::new("/home/other"))
-        ),
-        "me (acme-platform)"
+        worktree_label("/home/me/codebase/worktrees/ab12/acme-platform", None),
+        "ab12 (acme-platform)"
     );
 }
 
 #[test]
 fn worktree_label_normalizes_worktrees_inside_main_checkout() {
-    let home = Some(Path::new("/home/me"));
     assert_eq!(
-        worktree_label_with_home(
+        worktree_label(
             "/home/me/codebase/acme-platform/.claude/worktrees/fix-crash-a1b2c3",
-            home
+            None
         ),
         "acme-platform (fix-crash-a1b2c3)"
     );
     assert_eq!(
-        worktree_label_with_home("/home/me/codebase/acme-platform/worktrees/fix", home),
+        worktree_label(
+            "/home/me/codebase/acme-platform/.claude/worktrees/fix-crash-a1b2c3/src",
+            None
+        ),
+        "acme-platform (fix-crash-a1b2c3)"
+    );
+    assert_eq!(
+        worktree_label(
+            "/home/me/codebase/acme-platform/.worktrees/fix-crash/src",
+            None
+        ),
+        "acme-platform (fix-crash)"
+    );
+    assert_eq!(
+        worktree_label("/home/me/codebase/acme-platform/worktrees/fix", None),
         "acme-platform (fix)"
     );
 }

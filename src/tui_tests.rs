@@ -900,21 +900,31 @@ fn time_groups_use_sort_timestamp_and_exact_bucket_boundaries() {
 #[test]
 fn directory_headers_normalize_git_worktrees() {
     let mut app = app_with_sessions();
-    for (session, cwd) in app.sessions.iter_mut().zip([
-        Some("/home/me/codebase/acme-platform"),
-        Some("/home/me/codebase/acme-platform.worktrees/feature-x"),
-        Some("/home/me/codebase/acme-platform/.claude/worktrees/fix-crash"),
-    ]) {
-        session.cwd = cwd.map(str::to_string);
+    app.sessions.clear();
+    for (index, cwd) in [
+        "/home/me/codebase/acme-platform",
+        "/home/me/codebase/acme-platform.worktrees/feature-x",
+        "/home/me/codebase/acme-platform/.claude/worktrees/fix-crash",
+        "/home/me/codebase/worktrees/acme-platform/review-y",
+        "/berth-test/codex/worktrees/ab12/acme-platform",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut session = listed("claude", &format!("s{index}"), None);
+        session.cwd = Some(cwd.into());
+        app.sessions.push(session);
     }
     app.set_sort(Sort::Directory);
     app.set_group(Some(Sort::Directory));
     assert_eq!(
-        group_headers(&list_buffer(&app, 12)),
+        group_headers(&list_buffer(&app, 14)),
         [
             "acme-platform",
+            "acme-platform (ab12)",
             "acme-platform (feature-x)",
             "acme-platform (fix-crash)",
+            "acme-platform (review-y)",
         ]
     );
 }
@@ -1021,7 +1031,7 @@ fn sort_sessions_orders_newest_first_with_stable_ties() {
     let mut d = listed("claude", "d", None);
     d.created_ms = 200;
     let mut sessions = vec![a, b, c, d];
-    sort_sessions(&mut sessions, Sort::Created, None);
+    sort_sessions(&mut sessions, Sort::Created, None, None);
     let order: Vec<&str> = sessions.iter().map(|s| s.session_id.as_str()).collect();
     assert_eq!(order, ["b", "d", "c", "a"]);
 }
