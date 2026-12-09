@@ -3,6 +3,7 @@ use std::io::{self, Write};
 use anyhow::Result;
 
 use crate::db;
+use crate::herdr;
 use crate::paths::Context;
 use crate::providers::{self, Provider};
 use crate::service;
@@ -49,6 +50,7 @@ fn collect(ctx: &Context) -> Vec<Check> {
         service_check(ctx),
         state(ctx),
         tmux_check(),
+        herdr_check(),
         fzf_check(),
     ];
     for &provider in providers::all() {
@@ -172,6 +174,25 @@ fn tmux_check() -> Check {
             name: "tmux",
             detail: "not on PATH (needed to resume CLI sessions)".into(),
         }
+    }
+}
+
+fn herdr_check() -> Check {
+    if !herdr::available() {
+        return Check {
+            level: Level::Skip,
+            name: "herdr-core",
+            detail: "not on PATH (optional terminal host)".into(),
+        };
+    }
+    Check {
+        level: Level::Ok,
+        name: "herdr-core",
+        detail: if herdr::running() {
+            "found (core running)".into()
+        } else {
+            "found (core not running)".into()
+        },
     }
 }
 

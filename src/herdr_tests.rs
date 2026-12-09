@@ -1,0 +1,91 @@
+use super::*;
+
+/// Real `terminal.list` facts, trimmed to the fields the mapping reads:
+/// a live agent terminal, a live shell, and a finished one.
+const LISTED: &str = r#"{
+  "hidden_finished": 1,
+  "machines": [],
+  "terminals": [
+    {
+      "address": "t14", "argv": ["/usr/bin/zsh"], "created_ms": 1796821281659,
+      "cwd": "/home/ian/codebase/application-icons", "exit_code": null,
+      "finished_ms": null,
+      "foreground": {"argv": ["pi"], "cwd": "/home/ian/codebase/agent-berth", "name": "pi", "pid": 1400433},
+      "labels": {}, "name": null, "parent": null, "pid": 1399353,
+      "state": "live", "status": {"app": "pi", "state": "working"},
+      "title": "π - agent-berth", "turn": 0
+    },
+    {
+      "address": "t3", "argv": ["/usr/bin/zsh"], "created_ms": 1796820537123,
+      "cwd": "/home/ian/codebase/application-icons", "exit_code": null,
+      "finished_ms": null,
+      "foreground": {"argv": ["/usr/bin/zsh"], "cwd": "/home/ian/codebase/gradual-platform", "name": "zsh", "pid": 1357423},
+      "labels": {}, "name": null, "parent": null, "pid": 1357422,
+      "state": "live", "status": null, "title": "", "turn": 0
+    },
+    {
+      "address": "t15", "argv": ["env", "BERTH_PROBE=1", "sleep", "60"],
+      "created_ms": 1796821582242, "cwd": "/tmp", "exit_code": null,
+      "finished_ms": 1796821583287, "foreground": null,
+      "labels": {}, "name": "berth-probe", "parent": null, "pid": 1416932,
+      "state": "finished", "status": null, "title": "", "turn": 0
+    },
+    {
+      "address": "vps/t7", "argv": ["zsh"], "created_ms": 1,
+      "cwd": "/home/ian", "finished_ms": null, "foreground": null,
+      "name": null, "pid": 999, "state": "live", "title": ""
+    }
+  ]
+}"#;
+
+fn panes() -> Vec<Pane> {
+    parse_list(serde_json::from_str(LISTED).unwrap()).unwrap()
+}
+
+#[test]
+fn live_local_terminals_map_to_panes() {
+    let panes = panes();
+    assert_eq!(panes.len(), 2);
+    let agent = &panes[0];
+    assert_eq!(agent.id, "t14");
+    assert_eq!(agent.pid, 1399353);
+    assert_eq!(agent.session, "herdr");
+    assert_eq!(agent.window_name, "π - agent-berth");
+    assert_eq!(agent.path, "/home/ian/codebase/agent-berth");
+    assert_eq!(agent.host, Host::Herdr);
+}
+
+#[test]
+fn finished_and_remote_terminals_are_left_out() {
+    let panes = panes();
+    let ids: Vec<&str> = panes.iter().map(|pane| pane.id.as_str()).collect();
+    assert!(!ids.contains(&"t15"));
+    assert!(!ids.contains(&"vps/t7"));
+}
+
+#[test]
+fn window_name_falls_back_to_foreground_then_address() {
+    let panes = panes();
+    assert_eq!(panes[1].window_name, "zsh");
+    let mut value: serde_json::Value = serde_json::from_str(LISTED).unwrap();
+    value["terminals"][1]["foreground"] = serde_json::Value::Null;
+    let panes = parse_list(value).unwrap();
+    assert_eq!(panes[1].window_name, "t3");
+    assert_eq!(panes[1].path, "/home/ian/codebase/application-icons");
+}
+
+#[test]
+fn named_terminal_uses_its_name_over_the_foreground() {
+    let mut value: serde_json::Value = serde_json::from_str(LISTED).unwrap();
+    value["terminals"][1]["name"] = serde_json::json!("reviewer");
+    let panes = parse_list(value).unwrap();
+    assert_eq!(panes[1].window_name, "reviewer");
+}
+
+#[test]
+fn host_of_id_reads_the_pane_id_shape() {
+    assert_eq!(Host::of_id("%14"), Host::Tmux);
+    assert_eq!(Host::of_id("t14"), Host::Herdr);
+    assert_eq!(Host::of_id("reviewer"), Host::Herdr);
+    assert_eq!(Host::of_id("vps/t7"), Host::Herdr);
+}

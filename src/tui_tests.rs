@@ -1,4 +1,5 @@
 use super::*;
+use crate::host::Host;
 use crate::store::SessionKind;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
@@ -1240,6 +1241,7 @@ fn preview_pane(id: &str) -> Pane {
         window: "0".into(),
         window_name: "agent".into(),
         path: "/tmp/project".into(),
+        host: Host::Tmux,
     }
 }
 

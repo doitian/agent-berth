@@ -92,6 +92,10 @@ impl Hub for Tmux {
         self.hosts(session)
     }
 
+    fn focus_keeps_terminal(&self) -> bool {
+        tmux::should_switch()
+    }
+
     fn send(&self, session: &ListedSession, message: &str) -> Result<()> {
         // Skip the tmux calls when there is no live process to type into. The
         // resolver checks liveness again, but a clear error is better here.

@@ -7,6 +7,8 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
 
+use crate::host::Host;
+
 const DEFAULT_CONFIG: &str = ".tmux-up.conf";
 
 #[cfg(windows)]
@@ -208,6 +210,8 @@ pub struct Pane {
     pub window: String,
     pub window_name: String,
     pub path: String,
+    #[serde(default)]
+    pub host: Host,
 }
 
 impl Pane {
@@ -229,6 +233,7 @@ impl Pane {
             window,
             window_name,
             path,
+            host: Host::Tmux,
         })
     }
 }

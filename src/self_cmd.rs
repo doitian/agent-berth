@@ -1,12 +1,13 @@
 //! The calling agent's own identity: its stable session id, derived from the
 //! provider's shell-tool environment when it exposes one, or from the
-//! enclosing tmux pane otherwise.
+//! enclosing terminal pane otherwise.
 use anyhow::{Context as _, Result, bail};
 
+use crate::host::{self, Host};
 use crate::hubs::tmux::showing_pane;
 use crate::paths::Context;
 use crate::store::{ListedSession, display_id};
-use crate::tmux::{self, Pane};
+use crate::tmux::Pane;
 use crate::{db, list, providers};
 
 pub(crate) struct Identity {
@@ -36,11 +37,7 @@ pub fn run(ctx: &Context, json: bool) -> Result<()> {
                 this.provider, this.session_id
             )
         })?;
-    let panes = if tmux::available() {
-        tmux::list_panes(true).unwrap_or_default()
-    } else {
-        Vec::new()
-    };
+    let panes = host::list_panes();
     println!("{}", list::to_json_object(session, &panes)?);
     Ok(())
 }
@@ -75,19 +72,22 @@ fn from_env(get: impl Fn(&str) -> Option<String>) -> Option<Identity> {
     })
 }
 
-/// Identity of the session the current tmux pane shows right now.
+/// Identity of the session the current terminal pane shows right now.
 fn from_current_pane(ctx: &Context) -> Result<Identity> {
-    let pane_id = env_value("TMUX_PANE").context(
-        "not inside a known agent session: no provider session id in the environment and $TMUX_PANE is unset",
-    )?;
+    let pane_id = env_value("TMUX_PANE")
+        .or_else(|| env_value("HC_TERMINAL_ID"))
+        .context(
+            "not inside a known agent session: no provider session id in the environment and neither $TMUX_PANE nor $HC_TERMINAL_ID is set",
+        )?;
     let sessions = db::query_stored(ctx)?;
-    let panes = tmux::list_panes(true)?;
+    let panes = host::list_panes();
+    let noun = Host::of_id(pane_id.trim()).noun();
     let mut showing = in_pane(&sessions, &panes, pane_id.trim());
     match showing.len() {
-        0 => bail!("no agent session is running in tmux pane {pane_id}"),
+        0 => bail!("no agent session is running in {noun} {pane_id}"),
         1 => Ok(showing.remove(0)),
         _ => bail!(
-            "tmux pane {pane_id} shows several sessions; pick one with `agent-berth search --tmux-pane {pane_id}`"
+            "{noun} {pane_id} shows several sessions; pick one with `agent-berth search --tmux-pane {pane_id}`"
         ),
     }
 }

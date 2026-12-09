@@ -1,4 +1,5 @@
 use super::*;
+use crate::host::Host;
 use crate::status::AgentStatus;
 use crate::store::SessionKind;
 
@@ -37,6 +38,7 @@ fn pane(id: &str, pid: u32, path: &str) -> Pane {
         window: "0".into(),
         window_name: "shell".into(),
         path: path.into(),
+        host: Host::Tmux,
     }
 }
 

@@ -1,4 +1,5 @@
 use super::*;
+use crate::host::Host;
 
 fn env_of<'a>(pairs: &'a [(&str, &str)]) -> impl Fn(&str) -> Option<String> + 'a {
     move |name| {
@@ -60,6 +61,7 @@ fn pane(id: &str, pid: u32) -> Pane {
         window: "0".into(),
         window_name: "agent".into(),
         path: "/work".into(),
+        host: Host::Tmux,
     }
 }
 

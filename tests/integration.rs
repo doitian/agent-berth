@@ -1554,7 +1554,7 @@ fn stop_kills_the_pane_showing_the_session() {
     assert_eq!(output.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("is not showing in any tmux pane"),
+        stderr.contains("is not showing in any terminal pane"),
         "{stderr}"
     );
     let _ = agent.kill();

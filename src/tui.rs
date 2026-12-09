@@ -20,6 +20,7 @@ use ratatui::widgets::{Block, Clear, List, ListItem, ListState, Paragraph, Wrap}
 use ratatui::{Frame, Terminal};
 
 use crate::duration::{format_duration, parse_duration};
+use crate::host::{self, Host};
 use crate::hubs::tmux::resolve_session_pane;
 use crate::hubs::{self, Hub, Preview, Tmux};
 use crate::paths::Context;
@@ -270,7 +271,7 @@ fn spawn_fetch(tx: &Sender<Fetched>, fetch: Fetch) {
                 } = *request;
                 let result = (|| {
                     let sessions = db::query_sessions(&ctx, resumable, idle)?;
-                    let panes = tmux::list_panes(true).unwrap_or_default();
+                    let panes = host::list_panes();
                     Ok((sessions, panes))
                 })();
                 Fetched::Refresh { generation, result }
@@ -279,7 +280,7 @@ fn spawn_fetch(tx: &Sender<Fetched>, fetch: Fetch) {
                 pane_id,
                 generation,
             } => {
-                let content = tmux::capture_pane(&pane_id).ok();
+                let content = host::capture(&pane_id).ok();
                 Fetched::Preview {
                     generation,
                     pane_id,
@@ -1247,7 +1248,8 @@ pub fn run(ctx: &Context) -> Result<()> {
                     Effect::None => {}
                     Effect::Quit => break,
                     Effect::Focus { session, hub } if hub.focus_in_foreground(&session) => {
-                        attach_effect(&mut guard, &mut app, || {
+                        let keeps_terminal = hub.focus_keeps_terminal();
+                        attach_effect(&mut guard, &mut app, keeps_terminal, || {
                             providers::focus(ctx, hub.as_ref(), &session)
                         });
                     }
@@ -1261,7 +1263,9 @@ pub fn run(ctx: &Context) -> Result<()> {
                     ),
                     Effect::Resume(session) => match resume_session(ctx, &session) {
                         Ok(pane) => {
-                            attach_effect(&mut guard, &mut app, || tmux::attach_pane(&pane))
+                            attach_effect(&mut guard, &mut app, tmux::should_switch(), || {
+                                tmux::attach_pane(&pane)
+                            })
                         }
                         Err(err) => app.message = Some(format!("{err:#}")),
                     },
@@ -1301,10 +1305,15 @@ pub fn run(ctx: &Context) -> Result<()> {
     Ok(())
 }
 
-/// Runs `attach`, which drives this terminal's tmux client, releasing the
-/// terminal to it unless the client only switches panes.
-fn attach_effect(guard: &mut TerminalGuard, app: &mut App, attach: impl FnOnce() -> Result<()>) {
-    let result = if tmux::should_switch() {
+/// Runs `attach`, releasing the terminal to it unless focusing only
+/// switches an attached client and keeps this terminal free.
+fn attach_effect(
+    guard: &mut TerminalGuard,
+    app: &mut App,
+    keeps_terminal: bool,
+    attach: impl FnOnce() -> Result<()>,
+) {
+    let result = if keeps_terminal {
         attach()
     } else {
         let _ = guard.suspend();
@@ -1649,10 +1658,11 @@ fn render_details(frame: &mut Frame, app: &App, area: Rect) {
         rows.push(("memo", memo.clone()));
     }
     if let Some(pane) = &app.selected_pane {
-        rows.push((
-            "tmux",
-            format!("{}:{} ({})", pane.session, pane.window_name, pane.id),
-        ));
+        let label = match pane.host {
+            Host::Tmux => "tmux",
+            Host::Herdr => "herdr",
+        };
+        rows.push((label, pane_label(pane)));
     }
     let lines: Vec<Line> = rows
         .into_iter()
@@ -1739,12 +1749,19 @@ fn branch_spans(branch: &str, status: Option<&git::RepoStatus>) -> Vec<Span<'sta
     spans
 }
 
+fn pane_label(pane: &Pane) -> String {
+    match pane.host {
+        Host::Tmux => format!("{}:{} ({})", pane.session, pane.window_name, pane.id),
+        Host::Herdr => format!("{} ({})", pane.window_name, pane.id),
+    }
+}
+
 fn render_preview(frame: &mut Frame, app: &App, area: Rect) {
     // A selected transcript always provides the content, even when the
     // session's pane exists but only hosts it as a background tab.
     let title = match (&app.selected_transcript, &app.selected_pane) {
         (Some(_), _) => " Conversation · live transcript ".into(),
-        (None, Some(pane)) => format!(" {}:{} ({}) ", pane.session, pane.window_name, pane.id),
+        (None, Some(pane)) => format!(" {} ", pane_label(pane)),
         (None, None) => " Preview ".into(),
     };
     let block = Block::bordered().title(title);

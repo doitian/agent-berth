@@ -2,10 +2,11 @@ use std::time::Duration;
 
 use anyhow::Result;
 
+use crate::host;
 use crate::hubs::tmux::showing_pane;
 use crate::paths::Context;
 use crate::store::{ListedSession, now_ms};
-use crate::tmux::{self, Pane};
+use crate::tmux::Pane;
 use crate::{db, list, pick};
 
 pub fn run(
@@ -25,7 +26,7 @@ pub fn run(
     );
     let panes = match tmux_pane {
         Some(pane_id) => {
-            let panes = tmux::list_panes(true)?;
+            let panes = host::list_panes();
             sessions = showing(sessions, &panes, pane_id.trim(), std::process::id());
             Some(panes)
         }
@@ -74,8 +75,8 @@ fn filter(
     sessions
 }
 
-/// Sessions that the tmux pane `pane_id` shows right now. A session hosted
-/// there only as a background tab, or one that has ended, is left out.
+/// Sessions that the terminal pane `pane_id` shows right now. A session
+/// hosted there only as a background tab, or one that has ended, is left out.
 fn showing(
     sessions: Vec<ListedSession>,
     panes: &[Pane],

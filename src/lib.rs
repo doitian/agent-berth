@@ -4,6 +4,8 @@ mod db;
 mod doctor;
 mod duration;
 mod git;
+mod herdr;
+mod host;
 mod hubs;
 mod ipc;
 mod list;
