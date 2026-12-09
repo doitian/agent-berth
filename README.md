@@ -439,9 +439,10 @@ field is `tmux_pane` or `herdr_terminal` accordingly.
 by `AGENT_BERTH_HOST` (`tmux` or `herdr`). Without it, the enclosing host
 wins: inside an hc terminal new sessions start in herdr, unless tmux is also
 present (tmux inside herdr keeps its panes); elsewhere tmux is the default.
-herdr-core must be on `PATH`; agent-berth never starts its core on its own —
-discovery only reads a core that is already running. `tui --tmux` remains
-tmux-only.
+herdr-core must be on `PATH`; discovery only reads a core that is already
+running and never starts one, while `new`/`resume` let hc start its core as
+usual. The herdr host is Linux/macOS only for now. `tui --tmux` and
+`attach --session` remain tmux-only.
 
 ### Environment variables
 

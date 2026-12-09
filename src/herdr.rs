@@ -21,7 +21,9 @@ const SEND_TIMEOUT: Duration = Duration::from_secs(75);
 const TRANSCRIPT_LINES: &str = "10000";
 
 pub fn available() -> bool {
-    crate::paths::on_path(BIN)
+    // hc ships for Windows too, but the spawn env wrapper and the socket
+    // detection here are unix-only; keep Windows on tmux/psmux for now.
+    !cfg!(windows) && crate::paths::on_path(BIN)
 }
 
 /// Whether this process runs inside an hc terminal.

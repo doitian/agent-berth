@@ -2631,3 +2631,206 @@ fn mock_llm_client_completes_and_reports_terminal_state() {
         std::thread::sleep(Duration::from_millis(50));
     }
 }
+
+#[cfg(not(windows))]
+mod herdr_host {
+    use super::*;
+
+    fn herdr_terminals(pid: u32, cwd: &Path) -> String {
+        json!([{
+            "address": "t9", "state": "live", "pid": pid,
+            "cwd": cwd, "title": "agent", "name": null,
+            "foreground": {"cwd": cwd, "name": "test-agent", "pid": pid},
+        }])
+        .to_string()
+    }
+
+    fn claude_herdr_session(sandbox: &mut Sandbox) -> (std::process::Child, String) {
+        sandbox.install_herdr();
+        let agent = sandbox.command(sandbox.fixture_agent()).spawn().unwrap();
+        let pid = agent.id();
+        sandbox.env.insert(
+            "FIXTURE_HERDR_TERMINALS".into(),
+            herdr_terminals(pid, &sandbox.project()).into(),
+        );
+        sandbox.notify(
+            "claude",
+            json!({
+                "session_id": "herdr-target", "hook_event_name": "UserPromptSubmit",
+                "pid": pid, "cwd": sandbox.project(),
+            }),
+        );
+        let id = stable_id(sandbox, "claude", "herdr-target");
+        (agent, id)
+    }
+
+    fn hc_logs(sandbox: &Sandbox) -> Vec<String> {
+        recorded(&sandbox.root.path().join("tmux-log"), "txt")
+            .into_iter()
+            .filter(|log| !log.contains("list-panes"))
+            .collect()
+    }
+
+    #[test]
+    fn new_spawns_a_herdr_terminal_with_the_delegator_env() {
+        let mut sandbox = Sandbox::new();
+        sandbox.install_herdr();
+        sandbox.start();
+        let output = success(sandbox.berth().env("AGENT_BERTH_HOST", "herdr").args([
+            "new",
+            "--delegator",
+            "claude-parent",
+            "test-agent",
+        ]));
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "t9");
+        let logs = hc_logs(&sandbox);
+        let run = logs
+            .iter()
+            .find(|log| log.starts_with("run\n"))
+            .unwrap_or_else(|| panic!("no hc run recorded: {logs:?}"));
+        assert!(run.contains("--bg\n--json\n--no-parent\n--no-notify\n--cwd"));
+        assert!(run.contains("--name\ntest-agent\n--\nenv\n"));
+        assert!(run.contains("AGENT_BERTH_DELEGATOR=claude-parent"));
+        assert!(run.ends_with("test-agent"));
+    }
+
+    #[test]
+    fn new_refuses_herdr_without_the_binary() {
+        let mut sandbox = Sandbox::new();
+        sandbox.start();
+        let output = sandbox
+            .berth()
+            .env("AGENT_BERTH_HOST", "herdr")
+            .args(["new", "test-agent"])
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("herdr-core is required to start an agent"),
+            "{stderr}"
+        );
+    }
+
+    #[test]
+    fn send_types_into_the_herdr_terminal() {
+        let mut sandbox = Sandbox::new();
+        sandbox.start();
+        let (mut agent, id) = claude_herdr_session(&mut sandbox);
+        success(sandbox.berth().args(["send", &id, "hello herdr"]));
+        let logs = hc_logs(&sandbox);
+        assert!(
+            logs.iter().any(|log| log == "send\nt9\n--\nhello herdr"),
+            "{logs:?}"
+        );
+        assert!(!logs.iter().any(|log| log.contains("send-keys")));
+        let _ = agent.kill();
+        let _ = agent.wait();
+    }
+
+    #[test]
+    fn stop_kills_the_herdr_terminal() {
+        let mut sandbox = Sandbox::new();
+        sandbox.start();
+        let (mut agent, id) = claude_herdr_session(&mut sandbox);
+        let output = success(sandbox.berth().args(["stop", "--dry-run", &id]));
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim(),
+            format!("would kill herdr terminal t9 showing claude {id}")
+        );
+        let output = success(sandbox.berth().args(["stop", &id]));
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim(),
+            format!("killed herdr terminal t9 showing claude {id}")
+        );
+        assert!(hc_logs(&sandbox).iter().any(|log| log == "kill\nt9"));
+        let _ = agent.kill();
+        let _ = agent.wait();
+    }
+
+    #[test]
+    fn list_json_reports_the_herdr_terminal() {
+        let mut sandbox = Sandbox::new();
+        sandbox.start();
+        let (mut agent, id) = claude_herdr_session(&mut sandbox);
+        let output = success(sandbox.berth().args(["list", "--json"]));
+        let sessions: Vec<Value> = serde_json::from_slice(&output.stdout).unwrap();
+        let session = sessions.iter().find(|session| session["id"] == id).unwrap();
+        assert_eq!(session["herdr_terminal"]["id"], "t9");
+        assert_eq!(session["herdr_terminal"]["host"], "herdr");
+        assert!(session.get("tmux_pane").is_none());
+        let _ = agent.kill();
+        let _ = agent.wait();
+    }
+
+    #[test]
+    fn logs_read_the_herdr_terminal() {
+        let mut sandbox = Sandbox::new();
+        sandbox.start();
+        let (mut agent, id) = claude_herdr_session(&mut sandbox);
+        sandbox.env.insert(
+            "FIXTURE_HERDR_READ".into(),
+            "hello from the terminal\n".into(),
+        );
+        let output = success(sandbox.berth().args(["logs", &id, "--final"]));
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(text.contains("hello from the terminal"), "{text}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("herdr terminal t9"), "{stderr}");
+        let _ = agent.kill();
+        let _ = agent.wait();
+    }
+
+    #[test]
+    fn resume_spawns_a_herdr_terminal_and_revives_on_report() {
+        let mut sandbox = Sandbox::new();
+        sandbox.start();
+        let (mut agent, id) = claude_herdr_session(&mut sandbox);
+        success(sandbox.berth().args(["stop", &id]));
+        let _ = agent.kill();
+        let _ = agent.wait();
+        let output = success(
+            sandbox
+                .berth()
+                .env("AGENT_BERTH_HOST", "herdr")
+                .args(["resume"]),
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim(),
+            "resumed claude herdr-target in herdr terminal t9"
+        );
+        assert!(
+            hc_logs(&sandbox)
+                .iter()
+                .any(|log| log.starts_with("run\n")
+                    && log.ends_with("claude\n--resume\nherdr-target")),
+            "{:?}",
+            hc_logs(&sandbox)
+        );
+        // The resumed session stays hidden until it reports busy again.
+        let output = success(sandbox.berth().args(["list", "--json"]));
+        let sessions: Vec<Value> = serde_json::from_slice(&output.stdout).unwrap();
+        assert!(!sessions.iter().any(|session| session["id"] == id));
+        let mut agent = sandbox.command(sandbox.fixture_agent()).spawn().unwrap();
+        sandbox.env.insert(
+            "FIXTURE_HERDR_TERMINALS".into(),
+            herdr_terminals(agent.id(), &sandbox.project()).into(),
+        );
+        sandbox.notify(
+            "claude",
+            json!({
+                "session_id": "herdr-target", "hook_event_name": "UserPromptSubmit",
+                "pid": agent.id(), "cwd": sandbox.project(),
+            }),
+        );
+        let output = success(sandbox.berth().args(["list", "--json"]));
+        let sessions: Vec<Value> = serde_json::from_slice(&output.stdout).unwrap();
+        let session = sessions
+            .iter()
+            .find(|session| session["id"] == id)
+            .expect("resumed session did not revive");
+        assert_eq!(session["herdr_terminal"]["id"], "t9");
+        let _ = agent.kill();
+        let _ = agent.wait();
+    }
+}

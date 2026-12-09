@@ -178,6 +178,19 @@ impl Sandbox {
         self.root.path().join("project")
     }
 
+    /// Put a fake herdr-core on PATH with a core socket file, so discovery
+    /// treats the host as installed and running.
+    pub fn install_herdr(&self) {
+        fs::copy(
+            fixture().path().join(executable("fixture")),
+            self.root.path().join("bin").join(executable("herdr-core")),
+        )
+        .unwrap();
+        let socket = self.root.path().join("run").join("herdr-core");
+        fs::create_dir_all(&socket).unwrap();
+        fs::write(socket.join("default.sock"), "").unwrap();
+    }
+
     pub fn start(&mut self) {
         assert!(self.server.is_none());
         let log = fs::File::create(self.root.path().join("server.log")).unwrap();

@@ -36,14 +36,18 @@ impl Host {
 /// enclosing host, tmux before herdr so tmux inside an hc terminal keeps
 /// its panes; otherwise tmux.
 pub fn for_spawn() -> Result<Host> {
-    choose(
+    let host = choose(
         std::env::var("AGENT_BERTH_HOST")
             .ok()
             .filter(|value| !value.is_empty())
             .as_deref(),
         tmux_inside(),
         herdr::inside(),
-    )
+    )?;
+    if host == Host::Herdr && cfg!(windows) {
+        bail!("herdr-core as a terminal host is not supported on Windows yet");
+    }
+    Ok(host)
 }
 
 fn choose(requested: Option<&str>, tmux_inside: bool, herdr_inside: bool) -> Result<Host> {

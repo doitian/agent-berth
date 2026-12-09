@@ -74,15 +74,28 @@ fn from_env(get: impl Fn(&str) -> Option<String>) -> Option<Identity> {
 
 /// Identity of the session the current terminal pane shows right now.
 fn from_current_pane(ctx: &Context) -> Result<Identity> {
-    let pane_id = env_value("TMUX_PANE")
-        .or_else(|| env_value("HC_TERMINAL_ID"))
+    let tmux_pane = env_value("TMUX_PANE");
+    let hc_terminal = env_value("HC_TERMINAL_ID");
+    let pane_id = tmux_pane
+        .as_deref()
+        .or(hc_terminal.as_deref())
         .context(
             "not inside a known agent session: no provider session id in the environment and neither $TMUX_PANE nor $HC_TERMINAL_ID is set",
         )?;
     let sessions = db::query_stored(ctx)?;
     let panes = host::list_panes();
-    let noun = Host::of_id(pane_id.trim()).noun();
+    let mut pane_id = pane_id.to_string();
     let mut showing = in_pane(&sessions, &panes, pane_id.trim());
+    // An hc terminal started from tmux inherits a stale TMUX_PANE; when it
+    // shows no session, the enclosing hc terminal is the innermost host.
+    if showing.is_empty()
+        && tmux_pane.is_some()
+        && let Some(hc) = hc_terminal
+    {
+        pane_id = hc;
+        showing = in_pane(&sessions, &panes, pane_id.trim());
+    }
+    let noun = Host::of_id(pane_id.trim()).noun();
     match showing.len() {
         0 => bail!("no agent session is running in {noun} {pane_id}"),
         1 => Ok(showing.remove(0)),

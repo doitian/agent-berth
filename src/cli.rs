@@ -75,8 +75,8 @@ enum Command {
         /// stable id
         #[arg(long, value_name = "ID")]
         delegated_by: Option<String>,
-        /// Only include the session this tmux pane shows now (e.g. %7, or
-        /// "$TMUX_PANE" for the current pane)
+        /// Only include the session this terminal pane shows now (e.g. %7
+        /// or t9, or "$TMUX_PANE" / "$HC_TERMINAL_ID" for the current one)
         #[arg(long, value_name = "PANE_ID")]
         tmux_pane: Option<String>,
         /// Print JSON

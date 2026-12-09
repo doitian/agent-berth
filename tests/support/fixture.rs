@@ -117,6 +117,33 @@ fn main() {
             format!("{name}\n{}", args.join("\n")),
         )
         .unwrap();
+    } else if name == "herdr-core" {
+        let dir = PathBuf::from(env::var_os("FIXTURE_LOG_DIR").unwrap());
+        let mut log = args.join("\n");
+        match args.first().map(String::as_str) {
+            Some("connect") => {
+                let mut line = String::new();
+                io::stdin().lock().read_line(&mut line).unwrap();
+                log.push_str("\n--stdin--\n");
+                log.push_str(&line);
+                let terminals =
+                    env::var("FIXTURE_HERDR_TERMINALS").unwrap_or_else(|_| "[]".into());
+                println!(
+                    "{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{\"terminals\":{terminals},\"hidden_finished\":0,\"machines\":[]}}}}"
+                );
+            }
+            Some("run") => {
+                let address = env::var("FIXTURE_HERDR_ADDRESS").unwrap_or_else(|_| "t9".into());
+                println!("{{\"address\":\"{address}\"}}");
+            }
+            Some("read") => {
+                if let Ok(text) = env::var("FIXTURE_HERDR_READ") {
+                    print!("{text}");
+                }
+            }
+            _ => {}
+        }
+        fs::write(dir.join(format!("hc-{}.txt", std::process::id())), log).unwrap();
     } else if name == "test-agent" {
         let report = format!(
             "{}\n{}\n{}\n{}",
