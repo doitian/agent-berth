@@ -1,9 +1,9 @@
-//! herdr-core (`hc`) terminals: a tmux-like host reached through its CLI and
-//! its stdin/stdout API (`hc connect`).
+//! herdr-core (`hc`) terminals: a tmux-like host reached through its CLI
+//! and its JSON-RPC socket, which discovery connects to directly so polling
+//! never starts a core.
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -31,21 +31,96 @@ pub fn inside() -> bool {
     std::env::var_os("HC_TERMINAL_ID").is_some_and(|value| !value.is_empty())
 }
 
+/// The core's socket, resolved like hc itself: `HC_SOCKET`, else `socket`
+/// in its config.toml, else `<runtime>/herdr-core/<session>.sock`, where the
+/// runtime dir is `XDG_RUNTIME_DIR`, else `/run/user/<uid>` when it exists,
+/// else the state directory (macOS, and logins without a runtime dir).
+#[cfg(unix)]
 fn socket() -> Option<PathBuf> {
-    if let Some(path) = crate::paths::env_path("HC_SOCKET") {
-        return Some(path);
-    }
-    Some(
-        crate::paths::env_path("XDG_RUNTIME_DIR")?
-            .join("herdr-core")
-            .join("default.sock"),
-    )
+    let session = std::env::var("HC_SESSION")
+        .ok()
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "default".into());
+    Some(socket_path(
+        crate::paths::env_path("HC_SOCKET"),
+        config_socket(),
+        &session,
+        runtime_dir(),
+        state_dir(),
+    ))
 }
 
-/// Whether the core is listening. Listing must not start it: agent-berth
-/// polls in a loop, and a merely installed hc should stay dormant.
-pub fn running() -> bool {
-    socket().is_some_and(|path| path.exists())
+#[cfg(not(unix))]
+fn socket() -> Option<PathBuf> {
+    None
+}
+
+fn socket_path(
+    hc_socket: Option<PathBuf>,
+    config_socket: Option<PathBuf>,
+    session: &str,
+    runtime: Option<PathBuf>,
+    state_home: PathBuf,
+) -> PathBuf {
+    hc_socket.or(config_socket).unwrap_or_else(|| {
+        let state = state_home.join("herdr-core").join(session);
+        runtime
+            .map(|dir| dir.join("herdr-core"))
+            .unwrap_or(state)
+            .join(format!("{session}.sock"))
+    })
+}
+
+#[cfg(unix)]
+fn runtime_dir() -> Option<PathBuf> {
+    if let Some(dir) = crate::paths::env_path("XDG_RUNTIME_DIR") {
+        return Some(dir);
+    }
+    let dir = PathBuf::from(format!("/run/user/{}", unsafe { libc::getuid() }));
+    dir.is_dir().then_some(dir)
+}
+
+fn state_dir() -> PathBuf {
+    crate::paths::env_path("XDG_STATE_HOME").unwrap_or_else(|| {
+        crate::paths::home_dir()
+            .unwrap_or_else(|_| "/".into())
+            .join(".local/state")
+    })
+}
+
+/// `socket = "..."` from hc's config.toml, read minimally: the one top-level
+/// key, quoted, possibly with a trailing comment.
+fn config_socket() -> Option<PathBuf> {
+    let path = crate::paths::env_path("XDG_CONFIG_HOME")
+        .unwrap_or_else(|| {
+            crate::paths::home_dir()
+                .unwrap_or_else(|_| "/".into())
+                .join(".config")
+        })
+        .join("herdr-core")
+        .join("config.toml");
+    let text = std::fs::read_to_string(path).ok()?;
+    config_socket_from(&text)
+}
+
+fn config_socket_from(text: &str) -> Option<PathBuf> {
+    for line in text.lines() {
+        let Some(rest) = line.trim().strip_prefix("socket") else {
+            continue;
+        };
+        let Some(value) = rest.trim_start().strip_prefix('=') else {
+            continue;
+        };
+        let value = value.trim();
+        for quote in ['"', '\''] {
+            if let Some(inner) = value.strip_prefix(quote)
+                && let Some(end) = inner.find(quote)
+            {
+                return Some(PathBuf::from(&inner[..end]));
+            }
+        }
+    }
+    None
 }
 
 #[derive(Debug, Deserialize)]
@@ -296,43 +371,44 @@ pub fn send_message(address: &str, message: &str) -> Result<()> {
     }
 }
 
-/// One API call over `hc connect`: write the request, close stdin, read the
-/// first response line. The full terminal facts (pid, foreground, labels)
-/// arrive in one call, where the CLI's `ls` summary would need a `get` each.
+/// One API call straight to the core's socket: connect, write the request,
+/// read the first response line. Connecting directly never starts a core —
+/// `hc connect` would start one when nobody is listening, even through a
+/// stale socket file — and a timed-out call leaves no process behind. The
+/// full terminal facts (pid, foreground, labels) arrive in one call, where
+/// the CLI's `ls` summary would need a `get` each.
+#[cfg(unix)]
 fn rpc(method: &str, params: serde_json::Value) -> Result<serde_json::Value> {
-    let mut child = command()
-        .arg("connect")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .context("herdr-core is not available")?;
+    use std::os::unix::net::UnixStream;
+
+    let socket = socket().context("no herdr-core socket path")?;
+    let mut stream = UnixStream::connect(&socket)
+        .with_context(|| format!("herdr-core is not listening at {}", socket.display()))?;
+    stream
+        .set_read_timeout(Some(RPC_TIMEOUT))
+        .context("herdr-core socket read timeout")?;
+    stream
+        .set_write_timeout(Some(RPC_TIMEOUT))
+        .context("herdr-core socket write timeout")?;
     let request =
         serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
-    child
-        .stdin
-        .take()
-        .context("herdr-core connect stdin")?
+    stream
         .write_all(format!("{request}\n").as_bytes())
-        .context("herdr-core connect request")?;
-    let stdout = child.stdout.take().context("herdr-core connect stdout")?;
-    let (tx, rx) = mpsc::channel();
-    thread::spawn(move || {
-        let mut line = String::new();
-        let _ = BufReader::new(stdout).read_line(&mut line);
-        let _ = tx.send(line);
-    });
-    let line = rx
-        .recv_timeout(RPC_TIMEOUT)
-        .context("herdr-core connect timed out")?;
-    let _ = child.kill();
-    let _ = child.wait();
-    let response: serde_json::Value =
-        serde_json::from_str(&line).context("herdr-core connect response")?;
+        .context("herdr-core request")?;
+    let mut line = String::new();
+    BufReader::new(&mut stream)
+        .read_line(&mut line)
+        .context("herdr-core response")?;
+    let response: serde_json::Value = serde_json::from_str(&line).context("herdr-core response")?;
     if let Some(error) = response.get("error") {
         bail!("herdr-core {method} failed: {error}");
     }
     Ok(response["result"].clone())
+}
+
+#[cfg(not(unix))]
+fn rpc(_method: &str, _params: serde_json::Value) -> Result<serde_json::Value> {
+    bail!("herdr-core is not supported on this platform")
 }
 
 fn command() -> Command {

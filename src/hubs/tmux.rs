@@ -174,8 +174,13 @@ fn live_session_pane<'a>(
     resolve_session_pane(panes, session, me)
 }
 
+/// The innermost pane whose root process is in the chain: with nested hosts
+/// (tmux inside herdr or the reverse) several panes match, and the session
+/// belongs to the deepest one, not the first listed.
 fn pane_for_pid<'a>(panes: &'a [Pane], chain: &[u32]) -> Option<&'a Pane> {
-    panes.iter().find(|pane| chain.contains(&pane.pid))
+    chain
+        .iter()
+        .find_map(|pid| panes.iter().find(|pane| pane.pid == *pid))
 }
 
 pub(crate) struct SessionPane<'a> {

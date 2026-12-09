@@ -188,10 +188,10 @@ fn herdr_check() -> Check {
     Check {
         level: Level::Ok,
         name: "herdr-core",
-        detail: if herdr::running() {
-            "found (core running)".into()
+        detail: if herdr::list_panes().is_ok() {
+            "found (core listening)".into()
         } else {
-            "found (core not running)".into()
+            "found (core not listening)".into()
         },
     }
 }

@@ -634,7 +634,10 @@ impl App {
                     .map(|resolved| (resolved.pane.clone(), resolved.own_content));
                 let hub = hubs::resolve(session, || {
                     let (pane, own_content) = resolved.clone().unzip();
-                    Tmux::new(pane, own_content.unwrap_or(false))
+                    Tmux::new(
+                        pane.filter(|pane| pane.host == Host::Tmux),
+                        own_content.unwrap_or(false),
+                    )
                 });
                 let preview = providers::preview(&self.ctx, hub.as_ref(), session);
                 (resolved, preview)
@@ -1070,7 +1073,12 @@ impl App {
             return Effect::None;
         };
         let hub = hubs::resolve(&session, || {
-            Tmux::new(self.selected_pane.clone(), self.pane_shows_session)
+            Tmux::new(
+                self.selected_pane
+                    .clone()
+                    .filter(|pane| pane.host == Host::Tmux),
+                self.pane_shows_session,
+            )
         });
         Effect::Focus {
             session: Box::new(session),

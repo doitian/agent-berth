@@ -2649,10 +2649,7 @@ mod herdr_host {
         sandbox.install_herdr();
         let agent = sandbox.command(sandbox.fixture_agent()).spawn().unwrap();
         let pid = agent.id();
-        sandbox.env.insert(
-            "FIXTURE_HERDR_TERMINALS".into(),
-            herdr_terminals(pid, &sandbox.project()).into(),
-        );
+        sandbox.set_herdr_terminals(herdr_terminals(pid, &sandbox.project()));
         sandbox.notify(
             "claude",
             json!({
@@ -2812,10 +2809,7 @@ mod herdr_host {
         let sessions: Vec<Value> = serde_json::from_slice(&output.stdout).unwrap();
         assert!(!sessions.iter().any(|session| session["id"] == id));
         let mut agent = sandbox.command(sandbox.fixture_agent()).spawn().unwrap();
-        sandbox.env.insert(
-            "FIXTURE_HERDR_TERMINALS".into(),
-            herdr_terminals(agent.id(), &sandbox.project()).into(),
-        );
+        sandbox.set_herdr_terminals(herdr_terminals(agent.id(), &sandbox.project()));
         sandbox.notify(
             "claude",
             json!({
@@ -2849,5 +2843,60 @@ mod herdr_host {
         assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), id);
         let _ = agent.kill();
         let _ = agent.wait();
+    }
+
+    /// Both hosts show a live session and the environment names the outer
+    /// tmux pane: ancestry must pick the inner hc terminal, not the pane id
+    /// inherited from the host the core was started from.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn self_picks_the_innermost_terminal_when_both_hosts_show_sessions() {
+        let mut sandbox = Sandbox::new();
+        sandbox.install_herdr();
+        sandbox.start();
+        let me = std::process::id();
+        let stat = fs::read_to_string("/proc/self/stat").unwrap();
+        let ppid: u32 = stat
+            .rsplit(')')
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap();
+        // Outer tmux pane rooted at our parent, inner hc terminal at us.
+        sandbox.env.insert(
+            "FIXTURE_TMUX_PANES".into(),
+            format!(
+                "%7\t{ppid}\tproject\t0\tshell\t{}",
+                sandbox.project().display()
+            )
+            .into(),
+        );
+        sandbox.set_herdr_terminals(herdr_terminals(me, &sandbox.project()));
+        sandbox.notify(
+            "claude",
+            json!({
+                "session_id": "outer", "hook_event_name": "UserPromptSubmit",
+                "pid": ppid, "cwd": sandbox.project(),
+            }),
+        );
+        sandbox.notify(
+            "claude",
+            json!({
+                "session_id": "inner", "hook_event_name": "UserPromptSubmit",
+                "pid": me, "cwd": sandbox.project(),
+            }),
+        );
+        let inner = stable_id(&sandbox, "claude", "inner");
+        let output = success(
+            sandbox
+                .berth()
+                .env("TMUX_PANE", "%7")
+                .env("HC_TERMINAL_ID", "t9")
+                .args(["self"]),
+        );
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), inner);
     }
 }

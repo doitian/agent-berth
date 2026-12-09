@@ -67,7 +67,7 @@ pub fn resolve(session: &ListedSession, tmux: impl FnOnce() -> Tmux) -> Box<dyn 
     // hub's own liveness error without listing any host's panes.
     let alive = session.pid.is_some_and(process::pid_alive)
         || session.pane_pid.is_some_and(process::pid_alive);
-    if alive && !tmux.hosts(session) && crate::herdr::available() && crate::herdr::running() {
+    if alive && !tmux.hosts(session) && crate::herdr::available() {
         let herdr = Herdr::lookup();
         if herdr.hosts(session) {
             return Box::new(herdr);

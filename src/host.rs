@@ -86,7 +86,7 @@ pub fn list_panes() -> Vec<Pane> {
     } else {
         Vec::new()
     };
-    if herdr::available() && herdr::running() {
+    if herdr::available() {
         panes.extend(herdr::list_panes().unwrap_or_default());
     }
     panes

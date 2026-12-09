@@ -50,6 +50,15 @@ fn pane_matches_by_pid_in_ancestor_chain() {
 }
 
 #[test]
+fn nested_hosts_match_the_innermost_pane() {
+    // tmux listed first, but the session descends from the herdr terminal
+    // inside it: the deeper ancestor wins.
+    let panes = [pane("%1", 20, "/a"), pane("t9", 10, "/a")];
+    assert_eq!(pane_for_pid(&panes, &[5, 10, 20]).unwrap().id, "t9");
+    assert_eq!(pane_for_pid(&panes, &[5, 20]).unwrap().id, "%1");
+}
+
+#[test]
 fn same_path_folds_separators_and_trailing_slashes() {
     assert!(same_path("C:\\work\\proj", "C:/work/proj"));
     assert!(same_path("/work/proj", "/work/proj/"));

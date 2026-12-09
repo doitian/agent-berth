@@ -98,3 +98,67 @@ fn terminal_names_fit_hc_rules_and_leave_suffix_room() {
     assert_eq!(terminal_name(""), "agent");
     assert!(terminal_name(&"x".repeat(60)).len() <= 28);
 }
+
+#[test]
+fn socket_path_prefers_hc_socket_then_config_then_runtime() {
+    let state = PathBuf::from("/state");
+    let runtime = Some(PathBuf::from("/run"));
+    assert_eq!(
+        socket_path(
+            Some("/env.sock".into()),
+            Some("/cfg.sock".into()),
+            "default",
+            runtime.clone(),
+            state.clone()
+        ),
+        PathBuf::from("/env.sock")
+    );
+    assert_eq!(
+        socket_path(
+            None,
+            Some("/cfg.sock".into()),
+            "default",
+            runtime.clone(),
+            state.clone()
+        ),
+        PathBuf::from("/cfg.sock")
+    );
+    assert_eq!(
+        socket_path(None, None, "default", runtime, state.clone()),
+        PathBuf::from("/run/herdr-core/default.sock")
+    );
+}
+
+#[test]
+fn socket_path_names_the_session_and_falls_back_to_state() {
+    let state = PathBuf::from("/state");
+    assert_eq!(
+        socket_path(
+            None,
+            None,
+            "work",
+            Some(PathBuf::from("/run")),
+            state.clone()
+        ),
+        PathBuf::from("/run/herdr-core/work.sock")
+    );
+    // No runtime dir (macOS, some ssh logins): beside the state, like hc.
+    assert_eq!(
+        socket_path(None, None, "default", None, state),
+        PathBuf::from("/state/herdr-core/default/default.sock")
+    );
+}
+
+#[test]
+fn config_socket_reads_the_one_top_level_key() {
+    assert_eq!(
+        config_socket_from("notes = false\nsocket = \"/tmp/hc.sock\" # comment\n"),
+        Some(PathBuf::from("/tmp/hc.sock"))
+    );
+    assert_eq!(
+        config_socket_from("socket = '/tmp/hc.sock'\n"),
+        Some(PathBuf::from("/tmp/hc.sock"))
+    );
+    assert_eq!(config_socket_from("socket_other = \"/x\"\n"), None);
+    assert_eq!(config_socket_from("shell = [\"nu\"]\n"), None);
+}
