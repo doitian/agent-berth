@@ -1,7 +1,10 @@
 //! herdr-core (`hc`) terminals: a tmux-like host reached through its CLI
 //! and its JSON-RPC socket, which discovery connects to directly so polling
 //! never starts a core.
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::Read;
+#[cfg(unix)]
+use std::io::{BufRead, BufReader, Write};
+#[cfg(unix)]
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::thread;
@@ -14,6 +17,7 @@ use crate::host::Host;
 use crate::tmux::Pane;
 
 const BIN: &str = "herdr-core";
+#[cfg(unix)]
 const RPC_TIMEOUT: Duration = Duration::from_secs(5);
 /// `hc send` waits out a human's unfinished draft (`draft_wait`, default
 /// 60s) before typing; cap the wait so a stuck draft cannot hang a caller.
@@ -50,11 +54,7 @@ fn socket() -> Option<PathBuf> {
     ))
 }
 
-#[cfg(not(unix))]
-fn socket() -> Option<PathBuf> {
-    None
-}
-
+#[cfg(unix)]
 fn socket_path(
     hc_socket: Option<PathBuf>,
     config_socket: Option<PathBuf>,
@@ -80,6 +80,7 @@ fn runtime_dir() -> Option<PathBuf> {
     dir.is_dir().then_some(dir)
 }
 
+#[cfg(unix)]
 fn state_dir() -> PathBuf {
     crate::paths::env_path("XDG_STATE_HOME").unwrap_or_else(|| {
         crate::paths::home_dir()
@@ -90,6 +91,7 @@ fn state_dir() -> PathBuf {
 
 /// `socket = "..."` from hc's config.toml, read minimally: the one top-level
 /// key, quoted, possibly with a trailing comment.
+#[cfg(unix)]
 fn config_socket() -> Option<PathBuf> {
     let path = crate::paths::env_path("XDG_CONFIG_HOME")
         .unwrap_or_else(|| {
@@ -103,6 +105,7 @@ fn config_socket() -> Option<PathBuf> {
     config_socket_from(&text)
 }
 
+#[cfg(unix)]
 fn config_socket_from(text: &str) -> Option<PathBuf> {
     for line in text.lines() {
         let Some(rest) = line.trim().strip_prefix("socket") else {

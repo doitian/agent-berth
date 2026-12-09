@@ -99,6 +99,7 @@ fn terminal_names_fit_hc_rules_and_leave_suffix_room() {
     assert!(terminal_name(&"x".repeat(60)).len() <= 28);
 }
 
+#[cfg(unix)]
 #[test]
 fn socket_path_prefers_hc_socket_then_config_then_runtime() {
     let state = PathBuf::from("/state");
@@ -129,6 +130,7 @@ fn socket_path_prefers_hc_socket_then_config_then_runtime() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn socket_path_names_the_session_and_falls_back_to_state() {
     let state = PathBuf::from("/state");
@@ -149,6 +151,7 @@ fn socket_path_names_the_session_and_falls_back_to_state() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn config_socket_reads_the_one_top_level_key() {
     assert_eq!(

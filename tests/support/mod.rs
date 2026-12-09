@@ -191,6 +191,7 @@ impl Sandbox {
 
     /// Put a fake herdr-core on PATH and serve its socket, so discovery
     /// treats the host as installed and listening.
+    #[cfg(not(windows))]
     pub fn install_herdr(&mut self) {
         let bin = self.root.path().join("bin").join(executable("herdr-core"));
         fs::copy(fixture().path().join(executable("fixture")), &bin).unwrap();
@@ -220,6 +221,7 @@ impl Sandbox {
     }
 
     /// The terminals the fake core reports, read fresh on every request.
+    #[cfg(not(windows))]
     pub fn set_herdr_terminals(&self, terminals: String) {
         fs::write(self.root.path().join("herdr-terminals.json"), terminals).unwrap();
     }
