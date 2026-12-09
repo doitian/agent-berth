@@ -2833,4 +2833,21 @@ mod herdr_host {
         let _ = agent.kill();
         let _ = agent.wait();
     }
+
+    #[test]
+    fn self_falls_back_to_the_hc_terminal_when_tmux_pane_is_stale() {
+        let mut sandbox = Sandbox::new();
+        sandbox.start();
+        let (mut agent, id) = claude_herdr_session(&mut sandbox);
+        let output = success(
+            sandbox
+                .berth()
+                .env("TMUX_PANE", "%99")
+                .env("HC_TERMINAL_ID", "t9")
+                .args(["self"]),
+        );
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), id);
+        let _ = agent.kill();
+        let _ = agent.wait();
+    }
 }
