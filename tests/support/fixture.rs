@@ -117,6 +117,45 @@ fn main() {
             format!("{name}\n{}", args.join("\n")),
         )
         .unwrap();
+    } else if name == "herdr-core" {
+        if args.first().map(String::as_str) == Some("herdr-serve") {
+            #[cfg(unix)]
+            {
+                use std::os::unix::net::UnixListener;
+                let _ = fs::remove_file(&args[1]);
+                let listener = UnixListener::bind(&args[1]).unwrap();
+                for stream in listener.incoming() {
+                    let Ok(mut stream) = stream else { continue };
+                    let mut line = String::new();
+                    if io::BufReader::new(&stream).read_line(&mut line).is_err() {
+                        continue;
+                    }
+                    let terminals = fs::read_to_string(&args[2]).unwrap_or_else(|_| "[]".into());
+                    let response = format!(
+                        "{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{\"terminals\":{terminals},\"hidden_finished\":0,\"machines\":[]}}}}\n"
+                    );
+                    let _ = stream.write_all(response.as_bytes());
+                }
+            }
+            #[cfg(not(unix))]
+            panic!("herdr-serve is unix-only");
+            return;
+        }
+        let dir = PathBuf::from(env::var_os("FIXTURE_LOG_DIR").unwrap());
+        let log = args.join("\n");
+        match args.first().map(String::as_str) {
+            Some("run") => {
+                let address = env::var("FIXTURE_HERDR_ADDRESS").unwrap_or_else(|_| "t9".into());
+                println!("{{\"address\":\"{address}\"}}");
+            }
+            Some("read") => {
+                if let Ok(text) = env::var("FIXTURE_HERDR_READ") {
+                    print!("{text}");
+                }
+            }
+            _ => {}
+        }
+        fs::write(dir.join(format!("hc-{}.txt", std::process::id())), log).unwrap();
     } else if name == "test-agent" {
         let report = format!(
             "{}\n{}\n{}\n{}",

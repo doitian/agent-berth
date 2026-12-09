@@ -1,4 +1,5 @@
 use super::*;
+use crate::host::Host;
 
 fn session(provider: &str, sid: &str, pid: u32) -> ListedSession {
     serde_json::from_value(serde_json::json!({
@@ -27,6 +28,7 @@ fn pane(id: &str, pid: u32) -> Pane {
         window: "0".into(),
         window_name: "agent".into(),
         path: "/work".into(),
+        host: Host::Tmux,
     }
 }
 

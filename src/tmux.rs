@@ -7,6 +7,8 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
 
+use crate::host::Host;
+
 const DEFAULT_CONFIG: &str = ".tmux-up.conf";
 
 #[cfg(windows)]
@@ -121,18 +123,11 @@ fn window_command(name: &str, cwd: &Path, cmd: &[String]) -> Vec<String> {
     args
 }
 
-/// `-e` flags forwarding AGENT_BERTH_* overrides to the new window: the tmux
-/// server passes its own (startup-time) environment to the processes it
-/// spawns, not the caller's. The caller's own delegator is not an override
-/// to forward; `new` names the new window's delegator explicitly.
+/// `-e` flags forwarding AGENT_BERTH_* overrides to the new window.
 fn passthrough_env() -> Vec<String> {
-    let mut vars: Vec<String> = std::env::vars()
-        .filter(|(key, _)| key.starts_with("AGENT_BERTH_") && key != crate::paths::DELEGATOR_ENV)
-        .map(|(key, value)| format!("{key}={value}"))
-        .collect();
-    vars.sort();
-    vars.into_iter()
-        .flat_map(|var| ["-e".into(), var])
+    crate::host::berth_env()
+        .into_iter()
+        .flat_map(|(key, value)| ["-e".into(), format!("{key}={value}")])
         .collect()
 }
 
@@ -208,6 +203,8 @@ pub struct Pane {
     pub window: String,
     pub window_name: String,
     pub path: String,
+    #[serde(default)]
+    pub host: Host,
 }
 
 impl Pane {
@@ -229,6 +226,7 @@ impl Pane {
             window,
             window_name,
             path,
+            host: Host::Tmux,
         })
     }
 }

@@ -1,4 +1,5 @@
 use super::*;
+use crate::host::Host;
 use crate::status::AgentStatus;
 use crate::store::SessionKind;
 
@@ -37,6 +38,7 @@ fn pane(id: &str, pid: u32, path: &str) -> Pane {
         window: "0".into(),
         window_name: "shell".into(),
         path: path.into(),
+        host: Host::Tmux,
     }
 }
 
@@ -45,6 +47,15 @@ fn pane_matches_by_pid_in_ancestor_chain() {
     let panes = [pane("%1", 10, "/a"), pane("%2", 20, "/b")];
     assert_eq!(pane_for_pid(&panes, &[99, 20, 5]).unwrap().id, "%2");
     assert!(pane_for_pid(&panes, &[99, 98]).is_none());
+}
+
+#[test]
+fn nested_hosts_match_the_innermost_pane() {
+    // tmux listed first, but the session descends from the herdr terminal
+    // inside it: the deeper ancestor wins.
+    let panes = [pane("%1", 20, "/a"), pane("t9", 10, "/a")];
+    assert_eq!(pane_for_pid(&panes, &[5, 10, 20]).unwrap().id, "t9");
+    assert_eq!(pane_for_pid(&panes, &[5, 20]).unwrap().id, "%1");
 }
 
 #[test]

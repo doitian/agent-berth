@@ -1,22 +1,24 @@
-//! End a delegated agent by killing the tmux pane that shows it. The session
-//! stays stored and searchable, and its transcript stays readable.
+//! End a delegated agent by killing the terminal pane that shows it. The
+//! session stays stored and searchable, and its transcript stays readable.
 use anyhow::{Result, bail};
 
 use crate::db;
+use crate::host;
 use crate::hubs::tmux::{running_pane, showing_pane};
 use crate::paths::Context as AppContext;
 use crate::pick;
 use crate::status::Source;
 use crate::store::ListedSession;
-use crate::tmux::{self, Pane};
+use crate::tmux::Pane;
 
 pub fn run(ctx: &AppContext, id: &str, force: bool, dry_run: bool) -> Result<()> {
     let sessions = db::query_stored(ctx)?;
     let session = pick::by_id(&sessions, id)?;
-    let panes = tmux::list_panes(true)?;
+    let panes = host::list_panes();
     let pane = target(session, &sessions, &panes, std::process::id(), force)?;
     let what = format!(
-        "tmux pane {} showing {} {}",
+        "{} {} showing {} {}",
+        pane.host.noun(),
         pane.id,
         session.provider,
         session.id()
@@ -25,7 +27,7 @@ pub fn run(ctx: &AppContext, id: &str, force: bool, dry_run: bool) -> Result<()>
         println!("would kill {what}");
         return Ok(());
     }
-    tmux::kill_pane(&pane.id)?;
+    host::kill(pane)?;
     println!("killed {what}");
     Ok(())
 }
@@ -57,7 +59,8 @@ fn target<'a>(
         .collect();
     if !others.is_empty() && !force {
         bail!(
-            "tmux pane {} also hosts {}; pass --force to end them too",
+            "{} {} also hosts {}; pass --force to end them too",
+            pane.host.noun(),
             pane.id,
             others.join(", ")
         );
@@ -70,9 +73,9 @@ fn no_pane(session: &ListedSession) -> String {
     if session.exited {
         format!("{name} has already exited")
     } else if session.source == Source::Desktop {
-        format!("{name} is a desktop session, not in a tmux pane")
+        format!("{name} is a desktop session, not in a terminal pane")
     } else {
-        format!("{name} is not showing in any tmux pane")
+        format!("{name} is not showing in any terminal pane")
     }
 }
 

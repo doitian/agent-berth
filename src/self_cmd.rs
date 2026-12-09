@@ -1,13 +1,14 @@
 //! The calling agent's own identity: its stable session id, derived from the
 //! provider's shell-tool environment when it exposes one, or from the
-//! enclosing tmux pane otherwise.
+//! enclosing terminal pane otherwise.
 use anyhow::{Context as _, Result, bail};
 
+use crate::host::{self, Host};
 use crate::hubs::tmux::showing_pane;
 use crate::paths::Context;
 use crate::store::{ListedSession, display_id};
-use crate::tmux::{self, Pane};
-use crate::{db, list, providers};
+use crate::tmux::Pane;
+use crate::{db, list, process, providers};
 
 pub(crate) struct Identity {
     pub provider: String,
@@ -36,11 +37,7 @@ pub fn run(ctx: &Context, json: bool) -> Result<()> {
                 this.provider, this.session_id
             )
         })?;
-    let panes = if tmux::available() {
-        tmux::list_panes(true).unwrap_or_default()
-    } else {
-        Vec::new()
-    };
+    let panes = host::list_panes();
     println!("{}", list::to_json_object(session, &panes)?);
     Ok(())
 }
@@ -75,19 +72,45 @@ fn from_env(get: impl Fn(&str) -> Option<String>) -> Option<Identity> {
     })
 }
 
-/// Identity of the session the current tmux pane shows right now.
+/// Identity of the session the current terminal pane shows right now. The
+/// enclosing terminal is found by process ancestry, innermost first: an
+/// inherited TMUX_PANE or HC_TERMINAL_ID can name an outer host's pane.
 fn from_current_pane(ctx: &Context) -> Result<Identity> {
-    let pane_id = env_value("TMUX_PANE").context(
-        "not inside a known agent session: no provider session id in the environment and $TMUX_PANE is unset",
-    )?;
+    let tmux_pane = env_value("TMUX_PANE");
+    let hc_terminal = env_value("HC_TERMINAL_ID");
+    let env_pane = tmux_pane
+        .as_deref()
+        .or(hc_terminal.as_deref())
+        .context(
+            "not inside a known agent session: no provider session id in the environment and neither $TMUX_PANE nor $HC_TERMINAL_ID is set",
+        )?
+        .to_string();
     let sessions = db::query_stored(ctx)?;
-    let panes = tmux::list_panes(true)?;
+    let panes = host::list_panes();
+    let chain = process::ancestors(std::process::id());
+    let pane_id = chain
+        .iter()
+        .find_map(|pid| panes.iter().find(|pane| pane.pid == *pid))
+        .map(|pane| pane.id.clone())
+        .unwrap_or_else(|| {
+            // No pane roots an ancestor: the environment's pane id, with a
+            // stale inherited TMUX_PANE giving way to the hc terminal.
+            if in_pane(&sessions, &panes, env_pane.trim()).is_empty()
+                && tmux_pane.is_some()
+                && let Some(hc) = hc_terminal
+            {
+                hc
+            } else {
+                env_pane.clone()
+            }
+        });
+    let noun = Host::of_id(pane_id.trim()).noun();
     let mut showing = in_pane(&sessions, &panes, pane_id.trim());
     match showing.len() {
-        0 => bail!("no agent session is running in tmux pane {pane_id}"),
+        0 => bail!("no agent session is running in {noun} {pane_id}"),
         1 => Ok(showing.remove(0)),
         _ => bail!(
-            "tmux pane {pane_id} shows several sessions; pick one with `agent-berth search --tmux-pane {pane_id}`"
+            "{noun} {pane_id} shows several sessions; pick one with `agent-berth search --tmux-pane {pane_id}`"
         ),
     }
 }

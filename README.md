@@ -6,7 +6,8 @@ agent-berth runs a small background server that tracks the status of your AI
 coding agent sessions — Claude Code, CodeBuddy, Codex, DeepSeek Harness, Grok,
 OpenCode, and Pi — through hooks installed into each agent. When the server or
 the host restarts, it can resume the sessions you were working on, each in its
-own tmux window, grouped by working directory.
+own terminal: a tmux window grouped by working directory, or a herdr-core
+terminal.
 
 ## Features
 
@@ -61,8 +62,9 @@ Scheduled Task on Windows. Use
 `agent-berth setup --no-service` to install hooks only.
 
 Resuming CLI sessions requires [tmux](https://github.com/tmux/tmux) (or
-[psmux](https://github.com/psmux/psmux) on Windows). Interactive selection
-uses [fzf](https://github.com/junegunn/fzf).
+[psmux](https://github.com/psmux/psmux) on Windows), or
+[herdr-core](https://herdr.dev/core/) as an alternative terminal host. Interactive
+selection uses [fzf](https://github.com/junegunn/fzf).
 
 ## Commands
 
@@ -394,6 +396,8 @@ ended sessions, within that window. Open tabs remain excluded even if idle;
 an OpenCode shared server staying alive does not count as an open tab. Selected
 sessions are grouped by working directory; each directory gets a tmux session
 and each agent session gets a window running the provider's resume command.
+With herdr-core as the terminal host, each session gets its own terminal
+instead.
 Pass a `pattern` to pick one session interactively with fzf, `--here` to only
 consider sessions in the current directory, and `--dry-run` to print the plan
 without starting anything. `list --resumable` shows exactly what `resume`
@@ -423,11 +427,29 @@ or `%LOCALAPPDATA%\agent-berth` on Windows). The IPC endpoint is
 `$XDG_RUNTIME_DIR/agent-berth.sock` on Unix and the `\\.\pipe\agent-berth`
 named pipe on Windows.
 
+### Terminal hosts
+
+Sessions run in tmux panes or in [herdr-core](https://herdr.dev/core/) (`hc`)
+terminals. agent-berth discovers sessions on both hosts: `list`, `attach`,
+`send`, `logs`, `stop`, `self`, `search --tmux-pane`, and TUI previews and
+focus work whichever host runs the session. In JSON output the computed pane
+field is `tmux_pane` or `herdr_terminal` accordingly.
+
+`new`, `resume`, and the TUI's resume key start sessions on one host, chosen
+by `AGENT_BERTH_HOST` (`tmux` or `herdr`). Without it, the enclosing host
+wins: inside an hc terminal new sessions start in herdr, unless tmux is also
+present (tmux inside herdr keeps its panes); elsewhere tmux is the default.
+herdr-core must be on `PATH`; discovery only reads a core that is already
+running and never starts one, while `new`/`resume` let hc start its core as
+usual. The herdr host is Linux/macOS only for now. `tui --tmux` and
+`attach --session` remain tmux-only.
+
 ### Environment variables
 
 | Variable | Effect |
 | --- | --- |
 | `AGENT_BERTH_SOCK` | Override the IPC endpoint (socket path or pipe name) |
+| `AGENT_BERTH_HOST` | Terminal host for `new`/`resume`: `tmux` or `herdr` (default: the enclosing host, tmux otherwise) |
 | `AGENT_BERTH_TMUX_SOCKET` | Add `tmux -L <name>` to every tmux invocation |
 | `AGENT_BERTH_TMUX_CONFIG` | Add `tmux -f <path>` to every tmux invocation |
 

@@ -92,6 +92,10 @@ impl Hub for Tmux {
         self.hosts(session)
     }
 
+    fn focus_keeps_terminal(&self) -> bool {
+        tmux::should_switch()
+    }
+
     fn send(&self, session: &ListedSession, message: &str) -> Result<()> {
         // Skip the tmux calls when there is no live process to type into. The
         // resolver checks liveness again, but a clear error is better here.
@@ -170,8 +174,13 @@ fn live_session_pane<'a>(
     resolve_session_pane(panes, session, me)
 }
 
+/// The innermost pane whose root process is in the chain: with nested hosts
+/// (tmux inside herdr or the reverse) several panes match, and the session
+/// belongs to the deepest one, not the first listed.
 fn pane_for_pid<'a>(panes: &'a [Pane], chain: &[u32]) -> Option<&'a Pane> {
-    panes.iter().find(|pane| chain.contains(&pane.pid))
+    chain
+        .iter()
+        .find_map(|pid| panes.iter().find(|pane| pane.pid == *pid))
 }
 
 pub(crate) struct SessionPane<'a> {

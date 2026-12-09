@@ -20,6 +20,7 @@ use ratatui::widgets::{Block, Clear, List, ListItem, ListState, Paragraph, Wrap}
 use ratatui::{Frame, Terminal};
 
 use crate::duration::{format_duration, parse_duration};
+use crate::host::{self, Host};
 use crate::hubs::tmux::resolve_session_pane;
 use crate::hubs::{self, Hub, Preview, Tmux};
 use crate::paths::Context;
@@ -270,7 +271,7 @@ fn spawn_fetch(tx: &Sender<Fetched>, fetch: Fetch) {
                 } = *request;
                 let result = (|| {
                     let sessions = db::query_sessions(&ctx, resumable, idle)?;
-                    let panes = tmux::list_panes(true).unwrap_or_default();
+                    let panes = host::list_panes();
                     Ok((sessions, panes))
                 })();
                 Fetched::Refresh { generation, result }
@@ -279,7 +280,7 @@ fn spawn_fetch(tx: &Sender<Fetched>, fetch: Fetch) {
                 pane_id,
                 generation,
             } => {
-                let content = tmux::capture_pane(&pane_id).ok();
+                let content = host::capture(&pane_id).ok();
                 Fetched::Preview {
                     generation,
                     pane_id,
@@ -633,7 +634,10 @@ impl App {
                     .map(|resolved| (resolved.pane.clone(), resolved.own_content));
                 let hub = hubs::resolve(session, || {
                     let (pane, own_content) = resolved.clone().unzip();
-                    Tmux::new(pane, own_content.unwrap_or(false))
+                    Tmux::new(
+                        pane.filter(|pane| pane.host == Host::Tmux),
+                        own_content.unwrap_or(false),
+                    )
                 });
                 let preview = providers::preview(&self.ctx, hub.as_ref(), session);
                 (resolved, preview)
@@ -1069,7 +1073,12 @@ impl App {
             return Effect::None;
         };
         let hub = hubs::resolve(&session, || {
-            Tmux::new(self.selected_pane.clone(), self.pane_shows_session)
+            Tmux::new(
+                self.selected_pane
+                    .clone()
+                    .filter(|pane| pane.host == Host::Tmux),
+                self.pane_shows_session,
+            )
         });
         Effect::Focus {
             session: Box::new(session),
@@ -1247,7 +1256,8 @@ pub fn run(ctx: &Context) -> Result<()> {
                     Effect::None => {}
                     Effect::Quit => break,
                     Effect::Focus { session, hub } if hub.focus_in_foreground(&session) => {
-                        attach_effect(&mut guard, &mut app, || {
+                        let keeps_terminal = hub.focus_keeps_terminal();
+                        attach_effect(&mut guard, &mut app, keeps_terminal, || {
                             providers::focus(ctx, hub.as_ref(), &session)
                         });
                     }
@@ -1261,7 +1271,10 @@ pub fn run(ctx: &Context) -> Result<()> {
                     ),
                     Effect::Resume(session) => match resume_session(ctx, &session) {
                         Ok(pane) => {
-                            attach_effect(&mut guard, &mut app, || tmux::attach_pane(&pane))
+                            let keeps_terminal = pane.host == Host::Tmux && tmux::should_switch();
+                            attach_effect(&mut guard, &mut app, keeps_terminal, || {
+                                host::attach(&pane)
+                            })
                         }
                         Err(err) => app.message = Some(format!("{err:#}")),
                     },
@@ -1301,10 +1314,15 @@ pub fn run(ctx: &Context) -> Result<()> {
     Ok(())
 }
 
-/// Runs `attach`, which drives this terminal's tmux client, releasing the
-/// terminal to it unless the client only switches panes.
-fn attach_effect(guard: &mut TerminalGuard, app: &mut App, attach: impl FnOnce() -> Result<()>) {
-    let result = if tmux::should_switch() {
+/// Runs `attach`, releasing the terminal to it unless focusing only
+/// switches an attached client and keeps this terminal free.
+fn attach_effect(
+    guard: &mut TerminalGuard,
+    app: &mut App,
+    keeps_terminal: bool,
+    attach: impl FnOnce() -> Result<()>,
+) {
+    let result = if keeps_terminal {
         attach()
     } else {
         let _ = guard.suspend();
@@ -1372,15 +1390,28 @@ fn resume_session(ctx: &Context, session: &ListedSession) -> Result<Pane> {
         .clone()
         .filter(|cwd| !cwd.is_empty())
         .context("session has no working directory")?;
-    if !tmux::available() {
-        bail!("tmux is required to resume CLI sessions");
-    }
     let cwd = PathBuf::from(cwd);
-    let name = tmux::ensure_session(&cwd)?;
     let window = resume::window_name(session);
-    let pane_id = tmux::spawn_window(&name, &window, &cwd, &session.cmdline, &[])?;
+    let pane_id = match host::for_spawn()? {
+        Host::Tmux => {
+            if !tmux::available() {
+                bail!("tmux is required to resume CLI sessions");
+            }
+            let name = tmux::ensure_session(&cwd)?;
+            tmux::spawn_window(&name, &window, &cwd, &session.cmdline, &[])?
+        }
+        Host::Herdr => {
+            if !crate::herdr::available() {
+                bail!("herdr-core is required to resume CLI sessions");
+            }
+            crate::herdr::spawn(&window, &cwd, &session.cmdline, &[])?
+        }
+    };
     db::mark_resumed(ctx, &session.provider, &session.session_id)?;
-    tmux::find_pane(&pane_id)?.context("resumed pane not found")
+    host::list_panes()
+        .into_iter()
+        .find(|pane| pane.id == pane_id)
+        .context("resumed pane not found")
 }
 
 fn remove_effect(app: &mut App, ctx: &Context, session: &ListedSession) {
@@ -1649,10 +1680,11 @@ fn render_details(frame: &mut Frame, app: &App, area: Rect) {
         rows.push(("memo", memo.clone()));
     }
     if let Some(pane) = &app.selected_pane {
-        rows.push((
-            "tmux",
-            format!("{}:{} ({})", pane.session, pane.window_name, pane.id),
-        ));
+        let label = match pane.host {
+            Host::Tmux => "tmux",
+            Host::Herdr => "herdr",
+        };
+        rows.push((label, pane_label(pane)));
     }
     let lines: Vec<Line> = rows
         .into_iter()
@@ -1739,12 +1771,19 @@ fn branch_spans(branch: &str, status: Option<&git::RepoStatus>) -> Vec<Span<'sta
     spans
 }
 
+fn pane_label(pane: &Pane) -> String {
+    match pane.host {
+        Host::Tmux => format!("{}:{} ({})", pane.session, pane.window_name, pane.id),
+        Host::Herdr => format!("{} ({})", pane.window_name, pane.id),
+    }
+}
+
 fn render_preview(frame: &mut Frame, app: &App, area: Rect) {
     // A selected transcript always provides the content, even when the
     // session's pane exists but only hosts it as a background tab.
     let title = match (&app.selected_transcript, &app.selected_pane) {
         (Some(_), _) => " Conversation · live transcript ".into(),
-        (None, Some(pane)) => format!(" {}:{} ({}) ", pane.session, pane.window_name, pane.id),
+        (None, Some(pane)) => format!(" {} ", pane_label(pane)),
         (None, None) => " Preview ".into(),
     };
     let block = Block::bordered().title(title);

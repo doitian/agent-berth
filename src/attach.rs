@@ -7,6 +7,7 @@ use anyhow::{Context, Result, bail};
 
 use crate::db;
 use crate::git;
+use crate::host;
 use crate::hubs::tmux::running_pane;
 use crate::paths::Context as AppContext;
 use crate::store::ListedSession;
@@ -20,9 +21,9 @@ pub fn run(
     dry_run: bool,
 ) -> Result<()> {
     let sessions = db::query_sessions(ctx, false, None)?;
-    let candidates = collect(&sessions, &tmux::list_panes(!session)?);
+    let candidates = collect(&sessions, &panes(!session)?);
     if candidates.is_empty() {
-        println!("No active agents in tmux panes.");
+        println!("No active agents in terminal panes.");
         return Ok(());
     }
     if dry_run {
@@ -61,10 +62,20 @@ pub fn run(
                 && current.session_id == candidate.session.session_id
         })
         .context("selected session is no longer active")?;
-    let panes = tmux::list_panes(!session)?;
+    let panes = panes(!session)?;
     let pane = running_pane(current, &panes, std::process::id())
         .context("selected session is no longer active")?;
-    tmux::attach_pane(&pane)
+    host::attach(&pane)
+}
+
+/// Panes to pick from: every host's, or only the current tmux session's
+/// with `--session`, which has no herdr equivalent.
+fn panes(all: bool) -> Result<Vec<Pane>> {
+    if all {
+        Ok(host::list_panes())
+    } else {
+        tmux::list_panes(false)
+    }
 }
 
 fn collect(sessions: &[ListedSession], panes: &[Pane]) -> Vec<Candidate> {
@@ -169,7 +180,7 @@ fn folder_name(path: &str) -> Option<String> {
 }
 
 fn fzf_args(query: Option<&str>, preview: bool) -> Vec<String> {
-    let preview_command = tmux::preview_command();
+    let preview_command = host::preview_command();
     let preview_window = if preview { "up:80%" } else { "up:80%:hidden" };
     let mut args: Vec<String> = [
         "--delimiter",

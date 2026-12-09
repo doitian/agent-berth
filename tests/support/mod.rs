@@ -62,6 +62,7 @@ pub struct Sandbox {
     pub endpoint: String,
     pub namespace: String,
     pub server: Option<Child>,
+    herdr: Option<Child>,
     _fixture: Arc<TempDir>,
 }
 
@@ -134,7 +135,16 @@ impl Sandbox {
             )
             .unwrap();
         }
-        env.insert("PATH".into(), bin.into_os_string());
+        env.insert("PATH".into(), bin.clone().into_os_string());
+        // Process ancestry (pane resolution, self) shells out to ps.
+        #[cfg(unix)]
+        if let Some(ps) = std::env::var_os("PATH").and_then(|path| {
+            std::env::split_paths(&path)
+                .map(|dir| dir.join("ps"))
+                .find(|path| path.is_file())
+        }) {
+            let _ = std::os::unix::fs::symlink(&ps, bin.join("ps"));
+        }
         env.insert("AGENT_BERTH_SOCK".into(), endpoint.clone().into());
         env.insert("AGENT_BERTH_TMUX_SOCKET".into(), namespace.clone().into());
         let config = root.path().join("tmux.conf");
@@ -152,6 +162,7 @@ impl Sandbox {
             endpoint,
             namespace,
             server: None,
+            herdr: None,
             _fixture: fixture,
         }
     }
@@ -176,6 +187,43 @@ impl Sandbox {
 
     pub fn project(&self) -> PathBuf {
         self.root.path().join("project")
+    }
+
+    /// Put a fake herdr-core on PATH and serve its socket, so discovery
+    /// treats the host as installed and listening.
+    #[cfg(not(windows))]
+    pub fn install_herdr(&mut self) {
+        let bin = self.root.path().join("bin").join(executable("herdr-core"));
+        fs::copy(fixture().path().join(executable("fixture")), &bin).unwrap();
+        let socket = self.root.path().join("run").join("herdr-core");
+        fs::create_dir_all(&socket).unwrap();
+        let terminals = self.root.path().join("herdr-terminals.json");
+        fs::write(&terminals, "[]").unwrap();
+        // Exec of a freshly copied binary can transiently fail ETXTBSY
+        // while parallel sandboxes copy the same fixture source.
+        let mut command = self.command(&bin);
+        command
+            .arg("herdr-serve")
+            .arg(socket.join("default.sock"))
+            .arg(&terminals)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let child = loop {
+            match command.spawn() {
+                Ok(child) => break child,
+                Err(error) if error.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => panic!("spawn fake herdr-core: {error}"),
+            }
+        };
+        self.herdr = Some(child);
+    }
+
+    /// The terminals the fake core reports, read fresh on every request.
+    #[cfg(not(windows))]
+    pub fn set_herdr_terminals(&self, terminals: String) {
+        fs::write(self.root.path().join("herdr-terminals.json"), terminals).unwrap();
     }
 
     pub fn start(&mut self) {
@@ -206,6 +254,10 @@ impl Sandbox {
 
     pub fn stop(&mut self) {
         if let Some(mut child) = self.server.take() {
+            let _ = child.kill();
+            child.wait().unwrap();
+        }
+        if let Some(mut child) = self.herdr.take() {
             let _ = child.kill();
             child.wait().unwrap();
         }

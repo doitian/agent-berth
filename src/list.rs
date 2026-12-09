@@ -3,10 +3,11 @@ use std::io::{self, Write};
 use anyhow::Result;
 
 use crate::db;
+use crate::host::{self, Host};
 use crate::hubs::tmux::running_pane;
 use crate::paths::{self, Context};
 use crate::store::ListedSession;
-use crate::tmux::{self, Pane};
+use crate::tmux::Pane;
 
 pub fn run(
     ctx: &Context,
@@ -35,20 +36,15 @@ pub fn run(
     Ok(())
 }
 
-/// Serialize sessions with their stable IDs and the tmux panes they run in,
-/// which are computed rather than stored and so are not part of
+/// Serialize sessions with their stable IDs and the terminal panes they run
+/// in, which are computed rather than stored and so are not part of
 /// `ListedSession` itself.
 pub(crate) fn to_json(sessions: &[ListedSession]) -> Result<String> {
-    // Without tmux no session has a pane, so the field is simply omitted.
-    let panes = if tmux::available() {
-        tmux::list_panes(true).unwrap_or_default()
-    } else {
-        Vec::new()
-    };
+    let panes = host::list_panes();
     to_json_with_panes(sessions, &panes)
 }
 
-/// Like [`to_json`], with tmux panes the caller already listed.
+/// Like [`to_json`], with terminal panes the caller already listed.
 pub(crate) fn to_json_with_panes(sessions: &[ListedSession], panes: &[Pane]) -> Result<String> {
     Ok(serde_json::to_string_pretty(&json_values(
         sessions,
@@ -75,7 +71,11 @@ fn json_values(
             if let Some(map) = value.as_object_mut() {
                 map.insert("id".into(), session.id().into());
                 if let Some(pane) = running_pane(session, panes, me) {
-                    map.insert("tmux_pane".into(), serde_json::to_value(pane)?);
+                    let key = match pane.host {
+                        Host::Tmux => "tmux_pane",
+                        Host::Herdr => "herdr_terminal",
+                    };
+                    map.insert(key.into(), serde_json::to_value(pane)?);
                 }
             }
             Ok(value)
