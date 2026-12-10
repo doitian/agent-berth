@@ -23,7 +23,7 @@ use crate::duration::{format_duration, parse_duration};
 use crate::host::{self, Host};
 use crate::hubs::tmux::resolve_session_pane;
 use crate::hubs::{self, Hub, Preview, Tmux};
-use crate::paths::Context;
+use crate::paths::{Context, LabelRoots};
 use crate::providers::{self, logo};
 use crate::status::{AgentStatus, Source};
 use crate::store::ListedSession;
@@ -600,7 +600,7 @@ impl App {
             &mut self.sessions,
             self.sort,
             self.group,
-            Some(&self.ctx.codex_home),
+            self.ctx.label_roots(),
         );
         self.restore_selection(keep);
         if self.has_preview() && self.preview_in_flight.is_none() {
@@ -808,7 +808,7 @@ impl App {
             &mut self.sessions,
             self.sort,
             self.group,
-            Some(&self.ctx.codex_home),
+            self.ctx.label_roots(),
         );
         self.restore_selection(keep);
     }
@@ -1546,25 +1546,27 @@ fn render_list(frame: &mut Frame, app: &App, area: Rect) {
     let now = crate::store::now_ms();
     let mut items = Vec::new();
     let mut previous_group = None;
+    let mut previous_repo: Option<String> = None;
+    let mut previous_worktree: Option<String> = None;
     let mut selected_row = None;
+    let header_budget = area.width.saturating_sub(4) as usize;
     for (index, session) in sessions.iter().enumerate() {
         if let Some(group_by) = app.group {
             let group = session_group(session, group_by, now);
             if previous_group.as_ref() != Some(&group) {
-                let label = if group_by == Sort::Directory {
-                    crate::paths::worktree_label(&group, Some(&app.ctx.codex_home))
+                if group_by == Sort::Directory {
+                    push_directory_headers(
+                        &mut items,
+                        &mut previous_repo,
+                        &mut previous_worktree,
+                        &group,
+                        app,
+                        header_budget,
+                    );
                 } else {
-                    group.clone()
-                };
-                let label = list::truncate(&label, area.width.saturating_sub(4) as usize);
-                items.push(
-                    ListItem::new(format!(" {label} ")).style(
-                        Style::default()
-                            .fg(latte::BLUE)
-                            .bg(latte::MANTLE)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                );
+                    let label = list::truncate(&group, header_budget);
+                    items.push(group_header(&label, 0));
+                }
                 previous_group = Some(group);
             }
         }
@@ -1619,6 +1621,43 @@ fn render_list(frame: &mut Frame, app: &App, area: Rect) {
     let mut state = ListState::default();
     state.select(selected_row);
     frame.render_stateful_widget(list_widget, area, &mut state);
+}
+
+fn push_directory_headers(
+    items: &mut Vec<ListItem<'static>>,
+    previous_repo: &mut Option<String>,
+    previous_worktree: &mut Option<String>,
+    group: &str,
+    app: &App,
+    budget: usize,
+) {
+    let label = crate::paths::dir_label(group, app.ctx.label_roots());
+    // A repo header also opens a second path with the same folder name, so
+    // groups never merge just because their labels match.
+    if previous_repo.as_deref() != Some(label.repo()) || label.worktree().is_none() {
+        let repo = list::truncate(label.repo(), budget);
+        items.push(group_header(&repo, 0));
+        *previous_repo = Some(label.repo().to_string());
+        *previous_worktree = None;
+    }
+    // Sessions of one worktree, including those in its subdirectories, share
+    // a single header; same-named worktrees elsewhere stay apart.
+    if let Some(worktree) = label.worktree()
+        && previous_worktree.as_deref() != Some(label.root())
+    {
+        let name = list::truncate(worktree, budget.saturating_sub(2));
+        items.push(group_header(&name, 2));
+        *previous_worktree = Some(label.root().to_string());
+    }
+}
+
+fn group_header(label: &str, indent: usize) -> ListItem<'static> {
+    ListItem::new(format!("{}{label} ", " ".repeat(indent + 1))).style(
+        Style::default()
+            .fg(latte::BLUE)
+            .bg(latte::MANTLE)
+            .add_modifier(Modifier::BOLD),
+    )
 }
 
 fn session_group(session: &ListedSession, group: Sort, now: u64) -> String {
@@ -1897,15 +1936,15 @@ fn sort_sessions(
     sessions: &mut [ListedSession],
     sort: Sort,
     group: Option<Sort>,
-    codex_home: Option<&Path>,
+    roots: LabelRoots<'_>,
 ) {
     sessions.sort_by(|a, b| {
         let group_order = match group {
-            Some(criterion) => compare_sessions(a, b, criterion, codex_home),
+            Some(criterion) => compare_sessions(a, b, criterion, roots),
             None => std::cmp::Ordering::Equal,
         };
         group_order
-            .then_with(|| compare_sessions(a, b, sort, codex_home))
+            .then_with(|| compare_sessions(a, b, sort, roots))
             .then_with(|| b.created_ms.cmp(&a.created_ms))
             .then_with(|| (&a.provider, &a.session_id).cmp(&(&b.provider, &b.session_id)))
     });
@@ -1915,7 +1954,7 @@ fn compare_sessions(
     a: &ListedSession,
     b: &ListedSession,
     criterion: Sort,
-    codex_home: Option<&Path>,
+    roots: LabelRoots<'_>,
 ) -> std::cmp::Ordering {
     match criterion {
         Sort::Created => b.created_ms.cmp(&a.created_ms),
@@ -1926,14 +1965,14 @@ fn compare_sessions(
             a.cwd.is_none(),
             a.cwd
                 .as_deref()
-                .map(|dir| crate::paths::worktree_label(dir, codex_home)),
+                .map(|dir| crate::paths::dir_label(dir, roots)),
             &a.cwd,
         )
             .cmp(&(
                 b.cwd.is_none(),
                 b.cwd
                     .as_deref()
-                    .map(|dir| crate::paths::worktree_label(dir, codex_home)),
+                    .map(|dir| crate::paths::dir_label(dir, roots)),
                 &b.cwd,
             )),
     }

@@ -898,7 +898,7 @@ fn time_groups_use_sort_timestamp_and_exact_bucket_boundaries() {
 }
 
 #[test]
-fn directory_headers_normalize_git_worktrees() {
+fn directory_headers_indent_worktrees_under_their_repo() {
     let mut app = app_with_sessions();
     app.sessions.clear();
     for (index, cwd) in [
@@ -921,12 +921,211 @@ fn directory_headers_normalize_git_worktrees() {
         group_headers(&list_buffer(&app, 14)),
         [
             "acme-platform",
-            "acme-platform (ab12)",
-            "acme-platform (feature-x)",
-            "acme-platform (fix-crash)",
-            "acme-platform (review-y)",
+            "  ab12",
+            "  feature-x",
+            "  fix-crash",
+            "  review-y",
         ]
     );
+}
+
+#[test]
+fn directory_headers_keep_a_repos_worktrees_together() {
+    let mut app = app_with_sessions();
+    app.sessions.clear();
+    app.ctx.home = PathBuf::from("/Users/me");
+    for (index, cwd) in [
+        "/Users/me/codebase/zeta-repo",
+        "/Users/me/codebase/worktrees/acme-platform/review-y",
+        "/Users/me/codebase/acme-platform",
+        "/Users/me/codebase/acme-platform/.claude/worktrees/fix-crash",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut session = listed("claude", &format!("s{index}"), None);
+        session.cwd = Some(cwd.into());
+        app.sessions.push(session);
+    }
+    app.set_sort(Sort::Directory);
+    app.set_group(Some(Sort::Directory));
+    assert_eq!(
+        group_headers(&list_buffer(&app, 12)),
+        ["acme-platform", "  fix-crash", "  review-y", "zeta-repo"]
+    );
+}
+
+#[test]
+fn directory_headers_show_the_repo_when_no_agent_runs_in_the_main_checkout() {
+    let mut app = app_with_sessions();
+    app.sessions.clear();
+    app.ctx.home = PathBuf::from("/Users/me");
+    for (index, cwd) in [
+        "/Users/me/codebase/worktrees/acme-platform/review-y",
+        "/Users/me/codebase/acme-platform.worktrees/feature-x",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut session = listed("claude", &format!("s{index}"), None);
+        session.cwd = Some(cwd.into());
+        app.sessions.push(session);
+    }
+    app.set_sort(Sort::Directory);
+    app.set_group(Some(Sort::Directory));
+    assert_eq!(
+        group_headers(&list_buffer(&app, 12)),
+        ["acme-platform", "  feature-x", "  review-y"]
+    );
+}
+
+#[test]
+fn directory_headers_do_not_repeat_the_repo_for_its_worktrees() {
+    let mut app = app_with_sessions();
+    app.sessions.clear();
+    app.ctx.home = PathBuf::from("/Users/me");
+    for (index, cwd) in [
+        "/Users/me/codebase/worktrees/acme-platform/review-y",
+        "/Users/me/codebase/worktrees/acme-platform/review-y/src",
+        "/Users/me/codebase/acme-platform",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut session = listed("claude", &format!("s{index}"), None);
+        session.cwd = Some(cwd.into());
+        app.sessions.push(session);
+    }
+    app.set_sort(Sort::Directory);
+    app.set_group(Some(Sort::Directory));
+    // Both paths of the same checkout share one worktree header.
+    assert_eq!(
+        group_headers(&list_buffer(&app, 12)),
+        ["acme-platform", "  review-y"]
+    );
+}
+
+#[test]
+fn directory_headers_keep_same_named_worktrees_apart() {
+    let mut app = app_with_sessions();
+    app.sessions.clear();
+    for (index, cwd) in [
+        "/home/me/a/proj/.worktrees/x",
+        "/home/me/b/proj/.worktrees/x",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut session = listed("claude", &format!("s{index}"), None);
+        session.cwd = Some(cwd.into());
+        app.sessions.push(session);
+    }
+    app.set_sort(Sort::Directory);
+    app.set_group(Some(Sort::Directory));
+    assert_eq!(
+        group_headers(&list_buffer(&app, 12)),
+        ["proj", "  x", "  x"]
+    );
+}
+
+#[test]
+fn navigation_crosses_directory_header_boundaries() {
+    let mut app = app_with_sessions();
+    app.sessions.clear();
+    app.ctx.home = PathBuf::from("/Users/me");
+    for (index, cwd) in [
+        "/Users/me/codebase/acme-platform",
+        "/Users/me/codebase/acme-platform/.claude/worktrees/fix-crash",
+        "/Users/me/codebase/worktrees/acme-platform/review-y",
+        "/Users/me/codebase/worktrees/acme-platform/review-y/src",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut session = listed("claude", &format!("s{index}"), None);
+        session.cwd = Some(cwd.into());
+        app.sessions.push(session);
+    }
+    app.set_sort(Sort::Directory);
+    app.set_group(Some(Sort::Directory));
+    assert_eq!(
+        group_headers(&list_buffer(&app, 12)),
+        ["acme-platform", "  fix-crash", "  review-y"]
+    );
+    // Headers are not selectable: j steps through the four sessions only.
+    for expected in ["s1", "s2", "s3", "s3"] {
+        app.handle_key(char_key('j'));
+        assert_eq!(app.selected_session().unwrap().session_id, expected);
+    }
+    for expected in ["s2", "s1", "s0", "s0"] {
+        app.handle_key(char_key('k'));
+        assert_eq!(app.selected_session().unwrap().session_id, expected);
+    }
+    // A viewport shorter than the headers above the selection still shows the
+    // selected session row.
+    for _ in 0..2 {
+        app.handle_key(char_key('j'));
+    }
+    let small = list_buffer(&app, 4);
+    assert!((1..3).any(|y| small[(1, y)].bg == latte::SURFACE0));
+}
+
+#[test]
+fn directory_headers_keep_plain_checkouts_apart_from_same_named_worktrees() {
+    let mut app = app_with_sessions();
+    app.sessions.clear();
+    for (index, cwd) in [
+        "/home/me/a/proj",
+        "/home/me/b/proj",
+        "/home/me/a/proj/.worktrees/x",
+        "/home/me/b/proj/.worktrees/x",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut session = listed("claude", &format!("s{index}"), None);
+        session.cwd = Some(cwd.into());
+        app.sessions.push(session);
+    }
+    app.set_sort(Sort::Directory);
+    app.set_group(Some(Sort::Directory));
+    // Plain checkouts always open their own header, and worktrees sort by
+    // their checkout path, so same-named repos never merge their sessions.
+    assert_eq!(
+        group_headers(&list_buffer(&app, 12)),
+        ["proj", "proj", "  x", "  x"]
+    );
+}
+
+#[test]
+fn directory_headers_truncate_worktrees_before_the_repo() {
+    let mut app = app_with_sessions();
+    app.sessions.clear();
+    app.ctx.home = PathBuf::from("/Users/ian");
+    let mut session = listed("claude", "s0", None);
+    session.cwd = Some(
+        "/Users/ian/.herdr/worktrees/gradual-platform/SC-13512-SC-14616-cs-phase-4-integration"
+            .into(),
+    );
+    app.sessions.push(session);
+    app.set_sort(Sort::Directory);
+    app.set_group(Some(Sort::Directory));
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(40, 5)).unwrap();
+    terminal
+        .draw(|frame| render_list(frame, &app, frame.area()))
+        .unwrap();
+    let headers = group_headers(terminal.backend().buffer());
+    assert_eq!(headers[0], "gradual-platform");
+    assert_eq!(headers[1].chars().count(), 2 + (40 - 4) - 2);
+    assert!(headers[1].starts_with("  SC-13512-"), "{headers:?}");
+    assert!(headers[1].ends_with('…'), "{headers:?}");
+
+    // Narrower than the header budget must still render without panicking.
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(6, 5)).unwrap();
+    terminal
+        .draw(|frame| render_list(frame, &app, frame.area()))
+        .unwrap();
+    assert_eq!(group_headers(terminal.backend().buffer()), ["g…", "  …"]);
 }
 
 fn list_buffer(app: &App, height: u16) -> ratatui::buffer::Buffer {
@@ -942,11 +1141,11 @@ fn group_headers(buffer: &ratatui::buffer::Buffer) -> Vec<String> {
     (1..buffer.area.height - 1)
         .filter(|&y| buffer[(1, y)].bg == latte::MANTLE)
         .map(|y| {
-            (1..buffer.area.width - 1)
+            let text: String = (1..buffer.area.width - 1)
                 .map(|x| buffer[(x, y)].symbol())
-                .collect::<String>()
-                .trim()
-                .to_string()
+                .collect();
+            let text = text.trim_end();
+            text.strip_prefix(' ').unwrap_or(text).to_string()
         })
         .collect()
 }
@@ -1031,7 +1230,7 @@ fn sort_sessions_orders_newest_first_with_stable_ties() {
     let mut d = listed("claude", "d", None);
     d.created_ms = 200;
     let mut sessions = vec![a, b, c, d];
-    sort_sessions(&mut sessions, Sort::Created, None, None);
+    sort_sessions(&mut sessions, Sort::Created, None, LabelRoots::default());
     let order: Vec<&str> = sessions.iter().map(|s| s.session_id.as_str()).collect();
     assert_eq!(order, ["b", "d", "c", "a"]);
 }

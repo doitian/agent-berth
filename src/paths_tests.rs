@@ -18,6 +18,11 @@ fn quote_path_wraps_spaces() {
     }
 }
 
+fn parts(path: &str, roots: LabelRoots<'_>) -> (String, Option<String>) {
+    let label = dir_label(path, roots);
+    (label.repo().into(), label.worktree().map(Into::into))
+}
+
 #[test]
 fn worktree_label_uses_folder_name_for_plain_directories() {
     for (path, expected) in [
@@ -31,28 +36,41 @@ fn worktree_label_uses_folder_name_for_plain_directories() {
         (r"C:\", "C:"),
         ("", "-"),
     ] {
-        assert_eq!(worktree_label(path, None), expected, "{path}");
+        assert_eq!(
+            parts(path, LabelRoots::default()),
+            (expected.into(), None),
+            "{path}"
+        );
     }
 }
 
 #[test]
 fn worktree_label_normalizes_sibling_worktrees_folder() {
     assert_eq!(
-        worktree_label("/home/me/codebase/acme-platform.worktrees/feature-x", None),
-        "acme-platform (feature-x)"
+        parts(
+            "/home/me/codebase/acme-platform.worktrees/feature-x",
+            LabelRoots::default()
+        ),
+        ("acme-platform".into(), Some("feature-x".into()))
     );
 }
 
 #[test]
 fn worktree_label_normalizes_central_worktrees_folder() {
+    let roots = LabelRoots {
+        home: Some(Path::new("/home/me")),
+        codex_home: Some(Path::new("/home/me/.codex")),
+    };
     for path in [
         "/home/me/codebase/worktrees/acme-platform/feature-x",
         "/home/me/codebase/worktrees/acme-platform/feature-x/src",
         r"C:\Users\me\codebase\worktrees\acme-platform\feature-x",
+        "/home/me/.herdr/worktrees/acme-platform/feature-x",
+        "/home/me/.herdr/worktrees/acme-platform/feature-x/src",
     ] {
         assert_eq!(
-            worktree_label(path, Some(Path::new("/home/me/.codex"))),
-            "acme-platform (feature-x)",
+            parts(path, roots),
+            ("acme-platform".into(), Some("feature-x".into())),
             "{path}"
         );
     }
@@ -61,61 +79,139 @@ fn worktree_label_normalizes_central_worktrees_folder() {
 #[test]
 fn worktree_label_normalizes_codex_worktrees_folder() {
     let codex_home = Some(Path::new("/home/me/.codex"));
+    let roots = LabelRoots {
+        home: Some(Path::new("/home/me")),
+        codex_home,
+    };
     for path in [
         "/home/me/.codex/worktrees/ab12/acme-platform",
         "/home/me/.codex/worktrees/ab12/acme-platform/src",
     ] {
         assert_eq!(
-            worktree_label(path, codex_home),
-            "acme-platform (ab12)",
+            parts(path, roots),
+            ("acme-platform".into(), Some("ab12".into())),
             "{path}"
         );
     }
     assert_eq!(
-        worktree_label("/home/me/.codex/worktrees/ab12", codex_home),
-        "ab12"
+        parts("/home/me/.codex/worktrees/ab12", roots),
+        ("ab12".into(), None)
     );
     // A relocated CODEX_HOME still anchors the layout.
     assert_eq!(
-        worktree_label(
+        parts(
             "/opt/codex/worktrees/ab12/acme-platform",
-            Some(Path::new("/opt/codex"))
+            LabelRoots {
+                home: Some(Path::new("/home/me")),
+                codex_home: Some(Path::new("/opt/codex")),
+            }
         ),
-        "acme-platform (ab12)"
+        ("acme-platform".into(), Some("ab12".into()))
     );
-    // Without the codex anchor, a two-level worktrees root reads as central.
+    // Without the codex anchor, a two-level worktrees root reads as central,
+    // so the folder order decides the roles.
     assert_eq!(
-        worktree_label("/home/me/codebase/worktrees/ab12/acme-platform", None),
-        "ab12 (acme-platform)"
+        parts(
+            "/home/me/codebase/worktrees/ab12/acme-platform",
+            LabelRoots {
+                home: Some(Path::new("/home/me")),
+                codex_home: None,
+            }
+        ),
+        ("ab12".into(), Some("acme-platform".into()))
     );
 }
 
 #[test]
 fn worktree_label_normalizes_worktrees_inside_main_checkout() {
-    assert_eq!(
-        worktree_label(
+    let roots = LabelRoots {
+        home: Some(Path::new("/home/me")),
+        codex_home: Some(Path::new("/home/me/.codex")),
+    };
+    for (path, worktree) in [
+        (
             "/home/me/codebase/acme-platform/.claude/worktrees/fix-crash-a1b2c3",
-            None
+            "fix-crash-a1b2c3",
         ),
-        "acme-platform (fix-crash-a1b2c3)"
-    );
-    assert_eq!(
-        worktree_label(
+        (
             "/home/me/codebase/acme-platform/.claude/worktrees/fix-crash-a1b2c3/src",
-            None
+            "fix-crash-a1b2c3",
         ),
-        "acme-platform (fix-crash-a1b2c3)"
-    );
-    assert_eq!(
-        worktree_label(
+        (
             "/home/me/codebase/acme-platform/.worktrees/fix-crash/src",
-            None
+            "fix-crash",
         ),
-        "acme-platform (fix-crash)"
-    );
+        ("/home/me/codebase/acme-platform/worktrees/fix", "fix"),
+    ] {
+        assert_eq!(
+            parts(path, roots),
+            ("acme-platform".into(), Some(worktree.into())),
+            "{path}"
+        );
+    }
+}
+
+#[test]
+fn directory_label_reads_central_agent_worktrees_by_worktree() {
+    let roots = LabelRoots {
+        home: Some(Path::new("/Users/ian")),
+        codex_home: Some(Path::new("/Users/ian/.codex")),
+    };
+    for path in [
+        "/Users/ian/.herdr/worktrees/gradual-platform/SC-13512-SC-14616-cs-phase-4-integration",
+        "/Users/ian/codebase/worktrees/gradual-platform/SC-13512-SC-14616-cs-phase-4-integration",
+    ] {
+        assert_eq!(
+            parts(path, roots),
+            (
+                "gradual-platform".into(),
+                Some("SC-13512-SC-14616-cs-phase-4-integration".into())
+            ),
+            "{path}"
+        );
+    }
+}
+
+#[test]
+fn same_named_worktrees_in_different_repos_keep_distinct_roots() {
+    let roots = LabelRoots::default();
+    let a = dir_label("/home/me/a/proj/.worktrees/x", roots);
+    let b = dir_label("/home/me/b/proj/.worktrees/x", roots);
+    for label in [&a, &b] {
+        assert_eq!(label.repo(), "proj");
+        assert_eq!(label.worktree(), Some("x"));
+    }
+    assert_ne!(a.root(), b.root());
+    // A subdirectory of a worktree keeps the worktree's root.
+    let sub = dir_label("/home/me/a/proj/.worktrees/x/src", roots);
+    assert_eq!(sub.root(), a.root());
+}
+
+#[test]
+fn directory_labels_sort_worktrees_next_to_their_repo() {
+    let roots = LabelRoots::default();
+    let mut labels: Vec<DirLabel> = [
+        "/home/me/codebase/other-repo",
+        "/home/me/codebase/acme-platform.worktrees/feature-x",
+        "/home/me/codebase/acme-platform",
+        "/home/me/codebase/worktrees/acme-platform/review-y",
+    ]
+    .into_iter()
+    .map(|path| dir_label(path, roots))
+    .collect();
+    labels.sort();
+    let ordered: Vec<(&str, Option<&str>)> = labels
+        .iter()
+        .map(|label| (label.repo(), label.worktree()))
+        .collect();
     assert_eq!(
-        worktree_label("/home/me/codebase/acme-platform/worktrees/fix", None),
-        "acme-platform (fix)"
+        ordered,
+        [
+            ("acme-platform", None),
+            ("acme-platform", Some("feature-x")),
+            ("acme-platform", Some("review-y")),
+            ("other-repo", None),
+        ]
     );
 }
 

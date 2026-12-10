@@ -170,10 +170,11 @@ The footer keeps a short hint line; press `?` for the full sheet.
 Group headers are independent of the sort order. They use `1h`, `1d`, `7d`, and
 `>7d` for creation/activity grouping: up to one hour, over one hour through one
 day, over one day through seven days, and older than seven days. Other group
-criteria group by agent name, status, or full working directory. Directory labels
-show the last two components with `/` separators, such as
-`codebase/agent-berth`; missing directories show `-`. Headers are skipped when
-moving between sessions.
+criteria group by agent name, status, or full working directory. Directory headers
+show the folder name and list a repo's git worktrees indented beneath it; the
+repo header appears even when no agent runs in the main checkout. Sorting keeps
+a repo and its worktrees together, long worktree names are shortened to fit, and
+missing directories show `-`. Headers are skipped when moving between sessions.
 
 ### Search
 

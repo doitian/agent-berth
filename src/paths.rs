@@ -67,6 +67,13 @@ impl Context {
         self.state_dir.join("state.redb")
     }
 
+    pub fn label_roots(&self) -> LabelRoots<'_> {
+        LabelRoots {
+            home: Some(&self.home),
+            codex_home: Some(&self.codex_home),
+        }
+    }
+
     pub fn json_legacy_path(&self) -> PathBuf {
         self.state_dir.join("state.json")
     }
@@ -132,57 +139,148 @@ pub fn home_dir() -> Result<PathBuf> {
         .context("HOME or USERPROFILE is not set")
 }
 
-/// Short label for a working directory, normalizing git worktree layouts to
-/// `name` or `name (worktree)` so a repo and its worktrees sort together.
-pub fn worktree_label(path: &str, codex_home: Option<&Path>) -> String {
+/// Where tool-managed worktree roots live, so their layouts are recognized
+/// rather than guessed from folder names alone.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct LabelRoots<'a> {
+    pub home: Option<&'a Path>,
+    pub codex_home: Option<&'a Path>,
+}
+
+/// A working directory as the repo it belongs to and, for git worktrees, its
+/// checkout name. Sorting uses `repo` then `worktree` so a repo and its
+/// worktrees stay together.
+#[derive(Debug, Clone)]
+pub struct DirLabel {
+    repo: String,
+    /// Path that identifies the checkout, so same-named directories at
+    /// different places stay apart.
+    root: String,
+    worktree: Option<String>,
+}
+
+impl DirLabel {
+    fn plain(name: &str, root: String) -> Self {
+        Self {
+            repo: name.into(),
+            root,
+            worktree: None,
+        }
+    }
+
+    fn with_worktree(repo: &str, worktree: &str, root: String) -> Self {
+        Self {
+            repo: repo.into(),
+            root,
+            worktree: Some(worktree.into()),
+        }
+    }
+
+    pub fn repo(&self) -> &str {
+        &self.repo
+    }
+
+    pub fn worktree(&self) -> Option<&str> {
+        self.worktree.as_deref()
+    }
+
+    pub fn root(&self) -> &str {
+        &self.root
+    }
+}
+
+impl PartialEq for DirLabel {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == std::cmp::Ordering::Equal
+    }
+}
+
+impl Eq for DirLabel {}
+
+impl PartialOrd for DirLabel {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for DirLabel {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        (&self.repo, &self.worktree, &self.root).cmp(&(&other.repo, &other.worktree, &other.root))
+    }
+}
+
+pub fn dir_label(path: &str, roots: LabelRoots<'_>) -> DirLabel {
     let normalized = path.replace('\\', "/");
     let components: Vec<&str> = normalized.split('/').filter(|c| !c.is_empty()).collect();
     let Some(&dir) = components.last() else {
-        return if normalized.contains('/') { "/" } else { "-" }.into();
+        return DirLabel::plain(
+            if normalized.contains('/') { "/" } else { "-" },
+            path.into(),
+        );
     };
-    if let Some(label) = codex_home.and_then(|home| codex_worktree_label(&components, home)) {
+    if let Some(label) = roots
+        .codex_home
+        .and_then(|home| codex_dir_label(&components, home))
+    {
         return label;
     }
     let Some(wt) = components[..components.len() - 1]
         .iter()
         .rposition(|c| is_worktrees_dir(c))
     else {
-        return dir.into();
+        return DirLabel::plain(dir, path_prefix(&components, components.len() - 1));
     };
     let name = components[wt];
     let worktree = components.get(wt + 1).copied().unwrap_or(dir);
+    let worktree_end = (wt + 1).min(components.len() - 1);
     if name.len() > ".worktrees".len() && name.ends_with(".worktrees") {
         let base = &name[..name.len() - ".worktrees".len()];
-        return format!("{base} ({worktree})");
+        return DirLabel::with_worktree(base, worktree, path_prefix(&components, worktree_end));
     }
+    // Inside a checkout the repo names the worktrees dir's parent; a dot dir
+    // directly under $HOME, such as ~/.herdr, hosts a central root instead.
     let nested = name.starts_with('.')
-        || wt
-            .checked_sub(1)
-            .is_some_and(|index| components[index].starts_with('.'));
+        || wt.checked_sub(1).is_some_and(|index| {
+            components[index].starts_with('.') && !is_tool_home(&components, wt, roots.home)
+        });
     // Central worktree root, e.g. ~/codebase/worktrees/<repo>/<worktree>.
     if !nested
         && let (Some(&repo), Some(&wt_name)) = (components.get(wt + 1), components.get(wt + 2))
     {
-        return format!("{repo} ({wt_name})");
+        return DirLabel::with_worktree(repo, wt_name, path_prefix(&components, wt + 2));
     }
-    // Worktree folder nested inside the main checkout, e.g. .claude/worktrees.
     match components[..wt]
         .iter()
         .rev()
         .copied()
         .find(|c| !c.starts_with('.'))
     {
-        Some(main) => format!("{main} ({worktree})"),
-        None => dir.into(),
+        Some(main) => {
+            DirLabel::with_worktree(main, worktree, path_prefix(&components, worktree_end))
+        }
+        None => DirLabel::plain(dir, path_prefix(&components, components.len() - 1)),
     }
+}
+
+fn path_prefix(components: &[&str], end: usize) -> String {
+    format!("/{}", components[..=end].join("/"))
 }
 
 fn is_worktrees_dir(component: &str) -> bool {
     component == "worktrees" || component.ends_with(".worktrees")
 }
 
+fn is_tool_home(components: &[&str], wt: usize, home: Option<&Path>) -> bool {
+    let Some(home) = home else { return false };
+    let home = home.display().to_string().replace('\\', "/");
+    let home: Vec<&str> = home.split('/').filter(|c| !c.is_empty()).collect();
+    wt == home.len() + 1
+        && components[..home.len()] == home[..]
+        && components[home.len()].starts_with('.')
+}
+
 /// Codex keeps repo-named checkouts under `$CODEX_HOME/worktrees/<id>/<repo>`.
-fn codex_worktree_label(components: &[&str], codex_home: &Path) -> Option<String> {
+fn codex_dir_label(components: &[&str], codex_home: &Path) -> Option<DirLabel> {
     let home = codex_home.display().to_string().replace('\\', "/");
     let home: Vec<&str> = home.split('/').filter(|c| !c.is_empty()).collect();
     if home.is_empty()
@@ -193,10 +291,14 @@ fn codex_worktree_label(components: &[&str], codex_home: &Path) -> Option<String
         return None;
     }
     let id = *components.get(home.len() + 1)?;
-    match components.get(home.len() + 2) {
-        Some(repo) => Some(format!("{repo} ({id})")),
-        None => Some(id.into()),
-    }
+    Some(match components.get(home.len() + 2) {
+        Some(repo) => DirLabel::with_worktree(
+            repo,
+            id,
+            path_prefix(components, (home.len() + 2).min(components.len() - 1)),
+        ),
+        None => DirLabel::plain(id, path_prefix(components, components.len() - 1)),
+    })
 }
 
 /// Environment variable `new` sets in an agent's window to the stable id of
