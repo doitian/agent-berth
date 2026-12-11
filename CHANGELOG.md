@@ -2,6 +2,21 @@
 
 All notable changes to this project are documented in this file.
 
+## [4.3.0](https://github.com/doitian/agent-berth/releases/tag/v4.3.0) - 2026-12-11
+
+### Added
+
+- Support central worktree root in directory labels ([8727379](https://github.com/doitian/agent-berth/commit/87273792af686ca73077a28e799f6c12df772492))
+
+### Changed
+
+- Rework directory grouping to nest worktrees under repo headers ([a910e3b](https://github.com/doitian/agent-berth/commit/a910e3b7f8c11bacf1a03a253e9ddacba8e051cb))
+
+### Fixed
+
+- Fix TUI lag when switching sessions ([9bc22d8](https://github.com/doitian/agent-berth/commit/9bc22d84883edf61319df9483fbfe49e21c3eff8))
+- Fix linux tmux pane test arity ([0e9ae9c](https://github.com/doitian/agent-berth/commit/0e9ae9c43e39ae3706ae5919fccf24f248711c4d))
+
 ## [4.2.0](https://github.com/doitian/agent-berth/releases/tag/v4.2.0) - 2026-12-09
 
 ### Added
