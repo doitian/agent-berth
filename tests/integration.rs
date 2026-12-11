@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use support::mock_llm::MockLlm;
-use support::{Sandbox, success};
+use support::{Agent, Sandbox, success};
 
 /// Locate an agent client on PATH, honoring Windows shim extensions such as
 /// the `.cmd` wrappers npm installs for JavaScript clients.
@@ -393,7 +393,7 @@ fn logs_falls_back_to_tmux_capture_without_a_local_transcript() {
     let mut sandbox = Sandbox::new();
     sandbox.start();
     let project = sandbox.project();
-    let mut agent = sandbox.command(sandbox.fixture_agent()).spawn().unwrap();
+    let mut agent = sandbox.spawn_agent();
     let pid = agent.id();
     // OpenCode has no file-based transcript, so the pane is the only source.
     sandbox.notify(
@@ -780,7 +780,7 @@ fn new_starts_the_command_in_a_window_of_the_directory_session() {
 fn new_wait_prints_the_session_id_once_the_agent_reports() {
     let mut sandbox = Sandbox::new();
     sandbox.start();
-    let mut agent = sandbox.command(sandbox.fixture_agent()).spawn().unwrap();
+    let mut agent = sandbox.spawn_agent();
     let pid = agent.id();
     // The fixture's tmux reports `%1` for the new window and lists it as
     // running the live agent process.
@@ -1235,7 +1235,7 @@ fn attach_resolves_active_agent_pane_and_attaches() {
     fs::create_dir_all(project.join(".git")).unwrap();
     fs::write(project.join(".git/HEAD"), "ref: refs/heads/attach-work\n").unwrap();
 
-    let mut agent = sandbox.command(sandbox.fixture_agent()).spawn().unwrap();
+    let mut agent = sandbox.spawn_agent();
     let pid = agent.id();
     sandbox.notify(
         "pi",
@@ -1287,7 +1287,7 @@ fn attach_resolves_active_agent_pane_and_attaches() {
 fn attach_session_scopes_panes_to_current_session() {
     let mut sandbox = Sandbox::new();
     sandbox.start();
-    let mut agent = sandbox.command(sandbox.fixture_agent()).spawn().unwrap();
+    let mut agent = sandbox.spawn_agent();
     let pid = agent.id();
     sandbox.notify(
         "pi",
@@ -1426,8 +1426,8 @@ fn send_uses_opencode_prompt_api_for_an_opencode_session() {
 }
 
 /// Start a live agent process and report it as a Claude session in pane `%7`.
-fn claude_pane_session(sandbox: &mut Sandbox) -> (std::process::Child, String) {
-    let agent = sandbox.command(sandbox.fixture_agent()).spawn().unwrap();
+fn claude_pane_session(sandbox: &mut Sandbox) -> (Agent, String) {
+    let agent = sandbox.spawn_agent();
     let pid = agent.id();
     sandbox.env.insert(
         "FIXTURE_TMUX_PANES".into(),
@@ -1753,7 +1753,7 @@ fn tui_tmux_creates_window_when_no_pane_runs_the_tui() {
     let mut sandbox = Sandbox::new();
     extend_path(&mut sandbox);
     sandbox.start();
-    let mut agent = sandbox.command(sandbox.fixture_agent()).spawn().unwrap();
+    let mut agent = sandbox.spawn_agent();
     let pid = agent.id();
     sandbox.env.insert(
         "FIXTURE_TMUX_PANES".into(),
@@ -2645,9 +2645,9 @@ mod herdr_host {
         .to_string()
     }
 
-    fn claude_herdr_session(sandbox: &mut Sandbox) -> (std::process::Child, String) {
+    fn claude_herdr_session(sandbox: &mut Sandbox) -> (Agent, String) {
         sandbox.install_herdr();
-        let agent = sandbox.command(sandbox.fixture_agent()).spawn().unwrap();
+        let agent = sandbox.spawn_agent();
         let pid = agent.id();
         sandbox.set_herdr_terminals(herdr_terminals(pid, &sandbox.project()));
         sandbox.notify(
@@ -2808,7 +2808,7 @@ mod herdr_host {
         let output = success(sandbox.berth().args(["list", "--json"]));
         let sessions: Vec<Value> = serde_json::from_slice(&output.stdout).unwrap();
         assert!(!sessions.iter().any(|session| session["id"] == id));
-        let mut agent = sandbox.command(sandbox.fixture_agent()).spawn().unwrap();
+        let mut agent = sandbox.spawn_agent();
         sandbox.set_herdr_terminals(herdr_terminals(agent.id(), &sandbox.project()));
         sandbox.notify(
             "claude",

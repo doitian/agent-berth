@@ -359,6 +359,42 @@ impl Sandbox {
     pub fn fixture_agent(&self) -> PathBuf {
         self.root.path().join("bin").join(executable("test-agent"))
     }
+
+    pub fn spawn_agent(&self) -> Agent {
+        let child = self
+            .command(self.fixture_agent())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        Agent(child)
+    }
+}
+
+/// A live fixture agent, killed when dropped. Its stdio is detached so a
+/// leaked process cannot keep the test harness's stdout open, which would
+/// stop the run from ever reporting its results.
+pub struct Agent(Child);
+
+impl Agent {
+    pub fn id(&self) -> u32 {
+        self.0.id()
+    }
+
+    pub fn kill(&mut self) -> std::io::Result<()> {
+        self.0.kill()
+    }
+
+    pub fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        self.0.wait()
+    }
+}
+
+impl Drop for Agent {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
 }
 
 impl Drop for Sandbox {
