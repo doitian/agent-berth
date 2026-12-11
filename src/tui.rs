@@ -2005,3 +2005,7 @@ fn status_style(status: AgentStatus) -> Style {
 #[cfg(test)]
 #[path = "tui_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "tui_bench.rs"]
+mod bench;
