@@ -22,7 +22,7 @@ use ratatui::{Frame, Terminal};
 use crate::duration::{format_duration, parse_duration};
 use crate::host::{self, Host};
 use crate::hubs::tmux::resolve_session_pane;
-use crate::hubs::{self, Hub, Preview, Tmux};
+use crate::hubs::{self, Hub, Preview};
 use crate::paths::{Context, LabelRoots};
 use crate::providers::{self, logo};
 use crate::status::{AgentStatus, Source};
@@ -33,6 +33,9 @@ use crate::{db, git, list, pick, process, resume, transcript};
 const TICK: Duration = Duration::from_millis(200);
 const REFRESH: Duration = Duration::from_secs(1);
 const PREVIEW_DEBOUNCE: Duration = Duration::from_millis(150);
+/// Worker results cannot wake the terminal poll, so the loop checks for them
+/// this often while any are outstanding.
+const RESULT_POLL: Duration = Duration::from_millis(10);
 const DEFAULT_IDLE: Duration = Duration::from_secs(20 * 60);
 const CACHE_CAP: usize = 64;
 
@@ -175,7 +178,6 @@ enum Fetch {
     },
     Send {
         session: Box<ListedSession>,
-        hub: Box<dyn Hub>,
         message: String,
     },
     Refresh(Box<RefreshRequest>),
@@ -200,6 +202,14 @@ struct RefreshRequest {
     resumable: bool,
     idle: Option<Duration>,
     generation: u64,
+}
+
+struct Refreshed {
+    sessions: Vec<ListedSession>,
+    panes: Vec<Pane>,
+    /// Listed here so resolving the selection's pane on the UI thread never
+    /// has to spawn `ps`.
+    processes: process::Table,
 }
 
 #[derive(Clone)]
@@ -229,7 +239,7 @@ enum Fetched {
     },
     Refresh {
         generation: u64,
-        result: Result<(Vec<ListedSession>, Vec<Pane>)>,
+        result: Result<Refreshed>,
     },
     Preview {
         generation: u64,
@@ -251,12 +261,9 @@ fn spawn_fetch(tx: &Sender<Fetched>, fetch: Fetch) {
             Fetch::Focus { ctx, session, hub } => {
                 Fetched::Focus(providers::focus(&ctx, hub.as_ref(), &session))
             }
-            Fetch::Send {
-                session,
-                hub,
-                message,
-            } => {
+            Fetch::Send { session, message } => {
                 let label = format!("{} {}", session.provider, session.session_id);
+                let hub = hubs::resolve(&session, hubs::Tmux::lookup);
                 Fetched::Send {
                     label,
                     result: providers::send(hub.as_ref(), &session, &message),
@@ -269,11 +276,11 @@ fn spawn_fetch(tx: &Sender<Fetched>, fetch: Fetch) {
                     idle,
                     generation,
                 } = *request;
-                let result = (|| {
-                    let sessions = db::query_sessions(&ctx, resumable, idle)?;
-                    let panes = host::list_panes();
-                    Ok((sessions, panes))
-                })();
+                let result = db::query_sessions(&ctx, resumable, idle).map(|sessions| Refreshed {
+                    sessions,
+                    panes: host::list_panes(),
+                    processes: process::Table::snapshot(),
+                });
                 Fetched::Refresh { generation, result }
             }
             Fetch::Preview {
@@ -324,6 +331,7 @@ struct App {
     group: Option<Sort>,
     sessions: Vec<ListedSession>,
     panes: Vec<Pane>,
+    processes: process::Table,
     selected: usize,
     selected_pane: Option<Pane>,
     /// The selected pane shows the selected session's own output. False when
@@ -358,6 +366,8 @@ struct App {
     needs_redraw: bool,
     fetch_tx: Sender<Fetched>,
     fetch_rx: Receiver<Fetched>,
+    /// Spawned fetches whose result has not been drained yet.
+    in_flight: usize,
     refresh_generation: u64,
     preview_generation: u64,
     git_generation: u64,
@@ -375,6 +385,7 @@ impl App {
             group: None,
             sessions: Vec::new(),
             panes: Vec::new(),
+            processes: process::Table::default(),
             selected: 0,
             selected_pane: None,
             // update_selection owns this flag; tests that drive select_preview
@@ -408,6 +419,7 @@ impl App {
             needs_redraw: true,
             fetch_tx,
             fetch_rx,
+            in_flight: 0,
             refresh_generation: 0,
             preview_generation: 0,
             git_generation: 0,
@@ -430,27 +442,47 @@ impl App {
         self.filtered().get(self.selected).copied()
     }
 
+    fn spawn(&mut self, fetch: Fetch) {
+        self.in_flight += 1;
+        spawn_fetch(&self.fetch_tx, fetch);
+    }
+
     fn refresh(&mut self) {
         self.refresh_generation += 1;
         let (resumable, idle) = match self.view {
             View::Active => (false, None),
             View::Resumable => (true, self.idle_enabled.then_some(self.idle)),
         };
-        spawn_fetch(
-            &self.fetch_tx,
-            Fetch::Refresh(Box::new(RefreshRequest {
-                ctx: self.ctx.clone(),
-                resumable,
-                idle,
-                generation: self.refresh_generation,
-            })),
-        );
+        self.spawn(Fetch::Refresh(Box::new(RefreshRequest {
+            ctx: self.ctx.clone(),
+            resumable,
+            idle,
+            generation: self.refresh_generation,
+        })));
     }
 
     fn drain_fetched(&mut self) {
         while let Ok(fetched) = self.fetch_rx.try_recv() {
+            self.in_flight = self.in_flight.saturating_sub(1);
             self.handle_fetched(fetched);
         }
+    }
+
+    /// How long the loop may block on terminal input: until the next
+    /// debounce or refresh falls due, and only briefly while worker results
+    /// are outstanding.
+    fn poll_timeout(&self, now: Instant, next_refresh: Instant) -> Duration {
+        if self.in_flight > 0 {
+            return RESULT_POLL;
+        }
+        let deadline = [self.preview_pending_since, self.git_pending_since]
+            .into_iter()
+            .flatten()
+            .map(|since| since + PREVIEW_DEBOUNCE)
+            .fold(next_refresh, Instant::min);
+        deadline
+            .saturating_duration_since(now)
+            .clamp(RESULT_POLL, TICK)
     }
 
     fn handle_fetched(&mut self, fetched: Fetched) {
@@ -525,7 +557,7 @@ impl App {
                     return;
                 }
                 match result {
-                    Ok((sessions, panes)) => self.apply_refresh(sessions, panes),
+                    Ok(refreshed) => self.apply_refresh(refreshed),
                     Err(err) => {
                         self.message = Some(format!("{err:#}"));
                         self.needs_redraw = true;
@@ -589,13 +621,14 @@ impl App {
         }
     }
 
-    fn apply_refresh(&mut self, sessions: Vec<ListedSession>, panes: Vec<Pane>) {
+    fn apply_refresh(&mut self, refreshed: Refreshed) {
         let keep = self
             .selected_session()
             .map(|session| (session.provider.clone(), session.session_id.clone()));
         self.needs_redraw = true;
-        self.panes = panes;
-        self.sessions = sessions;
+        self.panes = refreshed.panes;
+        self.processes = refreshed.processes;
+        self.sessions = refreshed.sessions;
         sort_sessions(
             &mut self.sessions,
             self.sort,
@@ -635,15 +668,11 @@ impl App {
     fn update_selection(&mut self) {
         let (resolved, preview) = match self.selected_session() {
             Some(session) => {
-                let resolved = resolve_session_pane(&self.panes, session, std::process::id())
-                    .map(|resolved| (resolved.pane.clone(), resolved.own_content));
-                let hub = hubs::resolve(session, || {
-                    let (pane, own_content) = resolved.clone().unzip();
-                    Tmux::new(
-                        pane.filter(|pane| pane.host == Host::Tmux),
-                        own_content.unwrap_or(false),
-                    )
-                });
+                let resolved =
+                    resolve_session_pane(&self.panes, session, std::process::id(), &self.processes)
+                        .map(|resolved| (resolved.pane.clone(), resolved.own_content));
+                let (pane, own_content) = resolved.clone().unzip();
+                let hub = hubs::located(session, pane, own_content.unwrap_or(false));
                 let preview = providers::preview(&self.ctx, hub.as_ref(), session);
                 (resolved, preview)
             }
@@ -749,7 +778,7 @@ impl App {
 
     fn request_preview(&mut self) {
         if let Some(fetch) = self.next_preview_fetch(Instant::now()) {
-            spawn_fetch(&self.fetch_tx, fetch);
+            self.spawn(fetch);
         }
     }
 
@@ -763,13 +792,10 @@ impl App {
             return;
         };
         self.git_generation += 1;
-        spawn_fetch(
-            &self.fetch_tx,
-            Fetch::Git {
-                cwd,
-                generation: self.git_generation,
-            },
-        );
+        self.spawn(Fetch::Git {
+            cwd,
+            generation: self.git_generation,
+        });
     }
 
     fn move_by(&mut self, delta: i32) {
@@ -1082,14 +1108,11 @@ impl App {
         let Some(session) = self.selected_session().cloned() else {
             return Effect::None;
         };
-        let hub = hubs::resolve(&session, || {
-            Tmux::new(
-                self.selected_pane
-                    .clone()
-                    .filter(|pane| pane.host == Host::Tmux),
-                self.pane_shows_session,
-            )
-        });
+        let hub = hubs::located(
+            &session,
+            self.selected_pane.clone(),
+            self.pane_shows_session,
+        );
         Effect::Focus {
             session: Box::new(session),
             hub,
@@ -1260,7 +1283,8 @@ pub fn run(ctx: &Context) -> Result<()> {
             guard.terminal.draw(|frame| render(frame, &app))?;
             app.needs_redraw = false;
         }
-        if event::poll(TICK).context("poll terminal events")? {
+        let timeout = app.poll_timeout(Instant::now(), last_refresh + REFRESH);
+        if event::poll(timeout).context("poll terminal events")? {
             match event::read().context("read terminal event")? {
                 Event::Key(key) => match app.handle_key(key) {
                     Effect::None => {}
@@ -1271,14 +1295,11 @@ pub fn run(ctx: &Context) -> Result<()> {
                             providers::focus(ctx, hub.as_ref(), &session)
                         });
                     }
-                    Effect::Focus { session, hub } => spawn_fetch(
-                        &app.fetch_tx,
-                        Fetch::Focus {
-                            ctx: Box::new(ctx.clone()),
-                            session,
-                            hub,
-                        },
-                    ),
+                    Effect::Focus { session, hub } => app.spawn(Fetch::Focus {
+                        ctx: Box::new(ctx.clone()),
+                        session,
+                        hub,
+                    }),
                     Effect::Resume(session) => match resume_session(ctx, &session) {
                         Ok(pane) => {
                             let keeps_terminal = pane.host == Host::Tmux && tmux::should_switch();
@@ -1290,17 +1311,10 @@ pub fn run(ctx: &Context) -> Result<()> {
                     },
                     Effect::Remove(session) => remove_effect(&mut app, ctx, &session),
                     Effect::Memo(session, memo) => memo_effect(&mut app, ctx, &session, &memo),
-                    Effect::Send(session, message) => {
-                        let hub = hubs::resolve(&session, Tmux::lookup);
-                        spawn_fetch(
-                            &app.fetch_tx,
-                            Fetch::Send {
-                                session: Box::new(session),
-                                hub,
-                                message,
-                            },
-                        );
-                    }
+                    Effect::Send(session, message) => app.spawn(Fetch::Send {
+                        session: Box::new(session),
+                        message,
+                    }),
                     Effect::Lazygit(cwd) => lazygit_effect(&mut guard, &mut app, &cwd),
                     Effect::Browse(cwd, target) => browse_effect(&mut app, &cwd, target),
                 },

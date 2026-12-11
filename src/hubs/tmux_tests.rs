@@ -105,14 +105,15 @@ fn closed_tab_is_never_located_through_the_shared_server() {
     let panes = [pane("%1", me, "/work")];
     // The server descends from the pane of the TUI that started it.
     let mut session = plugin(me, Vec::new());
-    assert!(resolve_session_pane(&panes, &session, 0).is_some());
+    assert!(resolve_session_pane(&panes, &session, 0, &crate::process::Table::default()).is_some());
     session.tabbed = true;
-    assert!(resolve_session_pane(&panes, &session, 0).is_none());
+    assert!(resolve_session_pane(&panes, &session, 0, &crate::process::Table::default()).is_none());
     assert!(running_pane(&session, &panes, 0).is_none());
 
     session.pane_pid = Some(me);
     session.front = true;
-    let resolved = resolve_session_pane(&panes, &session, 0).unwrap();
+    let resolved =
+        resolve_session_pane(&panes, &session, 0, &crate::process::Table::default()).unwrap();
     assert_eq!(resolved.pane.id, "%1");
     assert!(resolved.own_content);
 }

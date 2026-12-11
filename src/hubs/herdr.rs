@@ -1,10 +1,7 @@
 //! Sessions running in herdr-core terminals, reached through the `hc` CLI.
-use std::sync::OnceLock;
+use anyhow::{Context as _, Result, bail};
 
-use anyhow::{Context as _, Result, anyhow, bail};
-
-use super::tmux::resolve_session_pane;
-use super::{Hub, Preview};
+use super::{Hub, Panes, Preview};
 use crate::herdr;
 use crate::paths::Context as AppContext;
 use crate::process;
@@ -14,43 +11,37 @@ use crate::transcript::Conversation;
 
 #[derive(Debug)]
 pub struct Herdr {
-    /// Listed on first use, so a hub that is never asked for a terminal runs
-    /// no hc commands. Errors are kept as text to report on every use.
-    panes: OnceLock<Result<Vec<Pane>, String>>,
+    panes: Panes,
 }
 
 impl Herdr {
+    pub fn new(pane: Option<Pane>, own_content: bool) -> Self {
+        Self {
+            panes: Panes::resolved(pane, own_content),
+        }
+    }
+
+    /// Finds the session's terminal among all herdr terminals when first
+    /// needed.
     pub fn lookup() -> Self {
         Self {
-            panes: OnceLock::new(),
+            panes: Panes::lazy(),
         }
     }
 
     #[cfg(test)]
     fn with_panes(panes: Vec<Pane>) -> Self {
         Self {
-            panes: OnceLock::from(Ok(panes)),
+            panes: Panes::listed(panes),
         }
     }
 
-    fn locate(&self, session: &ListedSession) -> Result<Option<(Pane, bool)>> {
-        let panes = self
-            .panes
-            .get_or_init(|| herdr::list_panes().map_err(|error| format!("{error:#}")));
-        let panes = panes.as_ref().map_err(|error| anyhow!("{error}"))?;
-        Ok(resolve_session_pane(panes, session, std::process::id())
-            .map(|resolved| (resolved.pane.clone(), resolved.own_content)))
-    }
-
     fn pane(&self, session: &ListedSession) -> Result<Option<Pane>> {
-        Ok(self.locate(session)?.map(|(pane, _)| pane))
+        self.panes.pane(session, herdr::list_panes)
     }
 
     fn own_pane(&self, session: &ListedSession) -> Result<Option<Pane>> {
-        Ok(self
-            .locate(session)?
-            .filter(|(_, own_content)| *own_content)
-            .map(|(pane, _)| pane))
+        self.panes.own_pane(session, herdr::list_panes)
     }
 }
 

@@ -104,3 +104,45 @@ fn send_refuses_a_session_with_no_live_process() {
         "{error}"
     );
 }
+
+#[test]
+fn located_hands_a_live_session_its_herdr_terminal() {
+    let session = listed();
+    let pane = terminal("t1", std::process::id(), "/work");
+    let hub = crate::hubs::located(&session, Some(pane.clone()), true);
+    assert!(hub.hosts(&session));
+    assert_eq!(hub.preview(&ctx(), &session), Some(Preview::Pane(pane)));
+}
+
+#[test]
+fn located_keeps_a_dead_session_out_of_herdr_terminals() {
+    let session = ListedSession {
+        pid: None,
+        ..listed()
+    };
+    let hub = crate::hubs::located(&session, Some(terminal("t1", 1, "/work")), true);
+    assert!(!hub.hosts(&session));
+    assert_eq!(hub.preview(&ctx(), &session), None);
+}
+
+#[test]
+fn located_never_hosts_a_desktop_session() {
+    let session = ListedSession {
+        source: Source::Desktop,
+        ..listed()
+    };
+    let hub = crate::hubs::located(&session, Some(terminal("t1", 1, "/work")), true);
+    assert!(!hub.hosts(&session));
+}
+
+#[test]
+fn located_hands_a_tmux_pane_to_the_tmux_hub() {
+    let session = listed();
+    let pane = Pane {
+        host: Host::Tmux,
+        ..terminal("%1", std::process::id(), "/work")
+    };
+    let hub = crate::hubs::located(&session, Some(pane.clone()), false);
+    assert!(hub.hosts(&session));
+    assert_eq!(hub.preview(&ctx(), &session), None);
+}

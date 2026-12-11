@@ -14,10 +14,70 @@ pub fn pid_alive(pid: u32) -> bool {
 
 /// Process ids from `pid` up to its root ancestor, starting with `pid`.
 pub fn ancestors(pid: u32) -> Vec<u32> {
-    if pid == 0 {
-        return Vec::new();
+    Table::default().ancestors(pid)
+}
+
+type Processes = std::collections::HashMap<u32, Process>;
+type Children = std::collections::HashMap<u32, Vec<u32>>;
+
+/// One process listing shared by every lookup made through it. Listing
+/// spawns `ps` on unix, which costs tens of milliseconds, so callers that
+/// resolve many sessions at once take it a single time; it is listed on first
+/// use, so a table nobody asks runs nothing.
+#[derive(Default)]
+pub struct Table {
+    processes: std::sync::OnceLock<Processes>,
+    children: std::sync::OnceLock<Children>,
+}
+
+impl std::fmt::Debug for Table {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Table")
+            .field("listed", &self.processes.get().is_some())
+            .finish()
     }
-    walk_ancestors(pid, &processes())
+}
+
+impl Table {
+    /// A table listed now rather than on first use, for building off the
+    /// thread that will read it.
+    pub fn snapshot() -> Self {
+        let table = Self::default();
+        table.children();
+        table
+    }
+
+    fn processes(&self) -> &Processes {
+        self.processes.get_or_init(processes)
+    }
+
+    fn children(&self) -> &Children {
+        self.children.get_or_init(|| {
+            let mut children = Children::new();
+            for (child, process) in self.processes() {
+                children.entry(process.parent).or_default().push(*child);
+            }
+            children
+        })
+    }
+
+    /// Process ids from `pid` up to its root ancestor, starting with `pid`.
+    pub fn ancestors(&self, pid: u32) -> Vec<u32> {
+        if pid == 0 {
+            return Vec::new();
+        }
+        walk_ancestors(pid, self.processes())
+    }
+
+    /// Whether the tree rooted at `pid` — including `pid` itself — contains a
+    /// live process named `name`, skipping `exclude` (the caller's own pid,
+    /// which would otherwise match its own pane).
+    pub fn tree_contains_named(&self, pid: u32, name: &str, exclude: u32) -> bool {
+        if pid == 0 {
+            return false;
+        }
+        tree_contains(pid, name, exclude, self.processes(), self.children())
+    }
 }
 
 struct Process {
@@ -29,15 +89,7 @@ struct Process {
 /// live process named `name`, skipping `exclude` (the caller's own pid, which
 /// would otherwise match its own pane).
 pub fn tree_contains_named(pid: u32, name: &str, exclude: u32) -> bool {
-    if pid == 0 {
-        return false;
-    }
-    let processes = processes();
-    let mut children: std::collections::HashMap<u32, Vec<u32>> = std::collections::HashMap::new();
-    for (child, process) in &processes {
-        children.entry(process.parent).or_default().push(*child);
-    }
-    tree_contains(pid, name, exclude, &processes, &children)
+    Table::default().tree_contains_named(pid, name, exclude)
 }
 
 fn tree_contains(

@@ -1,10 +1,8 @@
 //! Sessions running in tmux panes. Every session falls back to this hub, which
 //! reaches it only when a pane runs it.
-use std::sync::OnceLock;
+use anyhow::{Context as _, Result, bail};
 
-use anyhow::{Context as _, Result, anyhow, bail};
-
-use super::{Hub, Preview};
+use super::{Hub, Panes, Preview};
 use crate::paths::Context as AppContext;
 use crate::process;
 use crate::status::Source;
@@ -17,63 +15,31 @@ pub struct Tmux {
     panes: Panes,
 }
 
-#[derive(Debug)]
-enum Panes {
-    /// The caller already resolved the session's pane.
-    Resolved(Option<Located>),
-    /// Listed on first use, so a hub that is never asked for a pane runs no
-    /// tmux commands. Errors are kept as text to report on every use.
-    Lazy(OnceLock<Result<Vec<Pane>, String>>),
-}
-
-#[derive(Debug, Clone)]
-struct Located {
-    pane: Pane,
-    /// The pane shows this session's own output rather than hosting it as a
-    /// background tab.
-    own_content: bool,
-}
-
 impl Tmux {
     pub fn new(pane: Option<Pane>, own_content: bool) -> Self {
         Self {
-            panes: Panes::Resolved(pane.map(|pane| Located { pane, own_content })),
+            panes: Panes::resolved(pane, own_content),
         }
     }
 
     /// Finds the session's pane among all tmux panes when first needed.
     pub fn lookup() -> Self {
         Self {
-            panes: Panes::Lazy(OnceLock::new()),
+            panes: Panes::lazy(),
         }
     }
 
-    fn locate(&self, session: &ListedSession) -> Result<Option<Located>> {
-        let panes = match &self.panes {
-            Panes::Resolved(located) => return Ok(located.clone()),
-            Panes::Lazy(panes) => {
-                panes.get_or_init(|| tmux::list_panes(true).map_err(|error| format!("{error:#}")))
-            }
-        };
-        let panes = panes.as_ref().map_err(|error| anyhow!("{error}"))?;
-        Ok(
-            resolve_session_pane(panes, session, std::process::id()).map(|resolved| Located {
-                pane: resolved.pane.clone(),
-                own_content: resolved.own_content,
-            }),
-        )
-    }
-
     fn pane(&self, session: &ListedSession) -> Result<Option<Pane>> {
-        Ok(self.locate(session)?.map(|located| located.pane))
+        self.panes.pane(session, list)
     }
 
     fn own_pane(&self, session: &ListedSession) -> Result<Option<Pane>> {
-        Ok(self
-            .locate(session)?
-            .filter(|located| located.own_content)
-            .map(|located| located.pane))
+        self.panes.own_pane(session, list)
     }
+}
+
+fn list() -> Result<Vec<Pane>> {
+    tmux::list_panes(true)
 }
 
 impl Hub for Tmux {
@@ -171,7 +137,7 @@ fn live_session_pane<'a>(
     if !alive(session.pid) && !alive(session.pane_pid) {
         return None;
     }
-    resolve_session_pane(panes, session, me)
+    resolve_session_pane(panes, session, me, &process::Table::default())
 }
 
 /// The innermost pane whose root process is in the chain: with nested hosts
@@ -197,6 +163,7 @@ pub(crate) fn resolve_session_pane<'a>(
     panes: &'a [Pane],
     session: &ListedSession,
     me: u32,
+    processes: &process::Table,
 ) -> Option<SessionPane<'a>> {
     if session.source != Source::Cli {
         return None;
@@ -206,7 +173,7 @@ pub(crate) fn resolve_session_pane<'a>(
     // sound pane attribution — and the pane shows this session's own output
     // only when the host reports it as the front tab.
     if let Some(pid) = session.pane_pid.filter(|pid| process::pid_alive(*pid)) {
-        let chain = process::ancestors(pid);
+        let chain = processes.ancestors(pid);
         if let Some(pane) = pane_for_pid(panes, &chain) {
             return Some(SessionPane {
                 pane,
@@ -220,7 +187,7 @@ pub(crate) fn resolve_session_pane<'a>(
         return None;
     }
     if let Some(pid) = session.pid.filter(|pid| process::pid_alive(*pid)) {
-        let chain = process::ancestors(pid);
+        let chain = processes.ancestors(pid);
         if let Some(pane) = pane_for_pid(panes, &chain) {
             return Some(SessionPane {
                 pane,
@@ -228,7 +195,7 @@ pub(crate) fn resolve_session_pane<'a>(
             });
         }
     }
-    let pane = pane_running_client(panes, session, me)?;
+    let pane = pane_running_client(panes, session, me, processes)?;
     Some(SessionPane {
         pane,
         own_content: false,
@@ -243,11 +210,12 @@ fn pane_running_client<'a>(
     panes: &'a [Pane],
     session: &ListedSession,
     me: u32,
+    processes: &process::Table,
 ) -> Option<&'a Pane> {
     let binary = client_binary(session)?;
     let matches: Vec<&Pane> = panes
         .iter()
-        .filter(|pane| process::tree_contains_named(pane.pid, &binary, me))
+        .filter(|pane| processes.tree_contains_named(pane.pid, &binary, me))
         .collect();
     match session.cwd.as_deref().filter(|cwd| !cwd.is_empty()) {
         Some(cwd) => matches

@@ -30,6 +30,14 @@ fn listed(provider: &str, session_id: &str, title: Option<&str>) -> ListedSessio
     }
 }
 
+fn refreshed(sessions: Vec<ListedSession>) -> Refreshed {
+    Refreshed {
+        sessions,
+        panes: Vec::new(),
+        processes: process::Table::default(),
+    }
+}
+
 fn test_ctx() -> Context {
     Context::for_test(
         Path::new("/berth-test"),
@@ -1327,7 +1335,7 @@ fn refresh_uses_current_sort_after_mode_change_and_preserves_filtered_selection(
     app.set_view(View::Resumable);
     app.handle_fetched(Fetched::Refresh {
         generation: 1,
-        result: Ok((sessions, Vec::new())),
+        result: Ok(refreshed(sessions)),
     });
     assert_eq!(app.sort, Sort::Activity);
     assert_eq!(app.sessions[0].session_id, "ghi");
@@ -1402,7 +1410,7 @@ fn fetched_refresh_preserves_selection_after_navigation_and_reorder() {
     app.handle_key(char_key('j'));
     app.handle_fetched(Fetched::Refresh {
         generation: 1,
-        result: Ok((sessions, Vec::new())),
+        result: Ok(refreshed(sessions)),
     });
     assert_eq!(app.selected, 0);
     assert_eq!(app.selected_session().unwrap().session_id, "ghi");
@@ -1777,7 +1785,7 @@ fn desktop_preview_refreshes_and_supports_zoom_and_focus() {
     assert!(app.preview_maximized);
     let effect = app.attach_selected();
     assert_eq!(focus_target(&app, effect).1, Target::Unhosted);
-    app.apply_refresh(app.sessions.clone(), Vec::new());
+    app.apply_refresh(refreshed(app.sessions.clone()));
     let result = transcript_completion(&mut app, "Assistant: updated");
     app.handle_fetched(result);
     assert_eq!(app.preview.as_deref(), Some("Assistant: updated"));
@@ -1903,7 +1911,7 @@ fn refresh_keeps_live_transcript_preview_while_next_fetch_is_pending() {
     assert_eq!(app.preview.as_deref(), Some("Assistant: ready"));
     // A periodic refresh re-resolves the selection; the conversation must not
     // fall back to the loading state before the next fetch returns.
-    app.apply_refresh(app.sessions.clone(), Vec::new());
+    app.apply_refresh(refreshed(app.sessions.clone()));
     assert_eq!(app.preview.as_deref(), Some("Assistant: ready"));
     let result = transcript_completion(&mut app, "Assistant: updated");
     app.handle_fetched(result);
@@ -1944,4 +1952,60 @@ fn logos_cover_known_providers() {
     ] {
         assert_ne!(logo(provider), logo("unknown"), "{provider}");
     }
+}
+
+#[test]
+fn poll_timeout_waits_for_the_next_deadline_within_bounds() {
+    let mut app = App::new(&test_ctx());
+    let now = Instant::now();
+    let far = now + Duration::from_secs(5);
+    assert_eq!(app.poll_timeout(now, far), TICK);
+    assert_eq!(
+        app.poll_timeout(now, now + Duration::from_millis(40)),
+        Duration::from_millis(40)
+    );
+
+    app.preview_pending_since = Some(now - Duration::from_millis(100));
+    assert_eq!(
+        app.poll_timeout(now, far),
+        PREVIEW_DEBOUNCE - Duration::from_millis(100)
+    );
+
+    // An overdue deadline must not spin with a zero timeout.
+    app.preview_pending_since = Some(now - PREVIEW_DEBOUNCE * 2);
+    assert_eq!(app.poll_timeout(now, far), RESULT_POLL);
+}
+
+#[test]
+fn poll_timeout_checks_often_while_results_are_outstanding() {
+    let mut app = App::new(&test_ctx());
+    let now = Instant::now();
+    let far = now + Duration::from_secs(5);
+    app.in_flight = 1;
+    assert_eq!(app.poll_timeout(now, far), RESULT_POLL);
+    app.in_flight = 0;
+    assert_eq!(app.poll_timeout(now, far), TICK);
+}
+
+#[test]
+fn drained_results_settle_the_in_flight_count() {
+    let mut app = App::new(&test_ctx());
+    app.spawn(Fetch::Transcript {
+        source: transcript::Source {
+            provider: "no-such-provider".into(),
+            session_id: "abc".into(),
+            path: None,
+            root: None,
+        },
+        reader: Box::default(),
+        details: false,
+        generation: 0,
+    });
+    assert_eq!(app.in_flight, 1);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while app.in_flight > 0 && Instant::now() < deadline {
+        thread::sleep(RESULT_POLL);
+        app.drain_fetched();
+    }
+    assert_eq!(app.in_flight, 0);
 }
