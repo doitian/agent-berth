@@ -127,6 +127,6 @@ fn ended_plugin_session_has_no_pane() {
     // The pane runs the agent's binary in the session's directory, so only
     // the ended process keeps the pane from being attributed to it.
     let ended = plugin(u32::MAX, vec![comm.trim().into()]);
-    assert!(resolve_session_pane(&panes, &ended, 0).is_some());
+    assert!(resolve_session_pane(&panes, &ended, 0, &crate::process::Table::default()).is_some());
     assert!(running_pane(&ended, &panes, 0).is_none());
 }
