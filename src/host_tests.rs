@@ -23,7 +23,18 @@ fn enclosing_host_is_detected_tmux_first() {
 #[test]
 fn preview_command_dispatches_on_the_pane_id() {
     let command = preview_command();
+    let herdr = format!("{} read {{1}}", crate::herdr::cli_name());
     assert!(command.starts_with("case {1} in %*)"));
-    assert!(command.contains("herdr-core read {1}"));
+    assert!(command.contains(&herdr));
+    assert!(command.contains("capture-pane"));
+}
+
+#[cfg(windows)]
+#[test]
+fn preview_command_dispatches_on_the_pane_id() {
+    let command = preview_command();
+    let herdr = format!("{} read {{1}}", crate::herdr::cli_name());
+    assert!(command.contains("'%*')"));
+    assert!(command.contains(&herdr));
     assert!(command.contains("capture-pane"));
 }

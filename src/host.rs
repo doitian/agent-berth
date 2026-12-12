@@ -36,18 +36,14 @@ impl Host {
 /// enclosing host, tmux before herdr so tmux inside an hc terminal keeps
 /// its panes; otherwise tmux.
 pub fn for_spawn() -> Result<Host> {
-    let host = choose(
+    choose(
         std::env::var("AGENT_BERTH_HOST")
             .ok()
             .filter(|value| !value.is_empty())
             .as_deref(),
         tmux_inside(),
         herdr::inside(),
-    )?;
-    if host == Host::Herdr && cfg!(windows) {
-        bail!("herdr-core as a terminal host is not supported on Windows yet");
-    }
-    Ok(host)
+    )
 }
 
 fn choose(requested: Option<&str>, tmux_inside: bool, herdr_inside: bool) -> Result<Host> {
@@ -119,11 +115,22 @@ pub fn preview_command() -> String {
     let tmux = tmux::preview_command();
     #[cfg(windows)]
     {
-        tmux
+        let herdr = format!(
+            "{} read {{1}} | Select-Object -Last $lines",
+            herdr::cli_name()
+        );
+        format!(
+            "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); \
+             $lines = if ($env:FZF_PREVIEW_LINES) {{ [int]$env:FZF_PREVIEW_LINES }} else {{ 40 }}; \
+             if ('{{1}}' -like '%*') {{ {tmux} }} else {{ {herdr} }}"
+        )
     }
     #[cfg(not(windows))]
     {
-        let herdr = "herdr-core read {1} | tail -n \"${FZF_PREVIEW_LINES:-40}\"";
+        let herdr = format!(
+            "{} read {{1}} | tail -n \"${{FZF_PREVIEW_LINES:-40}}\"",
+            herdr::cli_name()
+        );
         format!("case {{1}} in %*) {tmux};; *) {herdr};; esac")
     }
 }

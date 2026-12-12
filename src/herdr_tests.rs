@@ -156,12 +156,79 @@ fn socket_path_names_the_session_and_falls_back_to_state() {
 fn config_socket_reads_the_one_top_level_key() {
     assert_eq!(
         config_socket_from("notes = false\nsocket = \"/tmp/hc.sock\" # comment\n"),
-        Some(PathBuf::from("/tmp/hc.sock"))
+        Some("/tmp/hc.sock".to_string())
     );
     assert_eq!(
         config_socket_from("socket = '/tmp/hc.sock'\n"),
-        Some(PathBuf::from("/tmp/hc.sock"))
+        Some("/tmp/hc.sock".to_string())
     );
     assert_eq!(config_socket_from("socket_other = \"/x\"\n"), None);
     assert_eq!(config_socket_from("shell = [\"nu\"]\n"), None);
+}
+
+#[cfg(windows)]
+#[test]
+fn pipe_names_lose_the_namespace_prefix() {
+    assert_eq!(
+        pipe_name(r"\\.\pipe\herdr-core-me-default.sock"),
+        "herdr-core-me-default.sock"
+    );
+    assert_eq!(pipe_name(r"\\.\PIPE\x.sock"), "x.sock");
+    assert_eq!(
+        pipe_name("herdr-core-me-default.sock"),
+        "herdr-core-me-default.sock"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn pick_pipe_prefers_this_users_pipe() {
+    let live = vec![
+        "herdr-core-bob-default.sock".to_string(),
+        "herdr-core-me-default.sock".to_string(),
+    ];
+    assert_eq!(
+        pick_pipe(&live, Some("me"), "default").as_deref(),
+        Some("herdr-core-me-default.sock")
+    );
+    // The reported name wins whatever its casing.
+    assert_eq!(
+        pick_pipe(&live, Some("ME"), "default").as_deref(),
+        Some("herdr-core-me-default.sock")
+    );
+    // Another user's pipe is never adopted; the derived name is tried instead.
+    assert_eq!(
+        pick_pipe(&live[..1], Some("eve"), "default").as_deref(),
+        Some("herdr-core-eve-default.sock")
+    );
+    assert_eq!(
+        pick_pipe(&[], Some("eve"), "work").as_deref(),
+        Some("herdr-core-eve-work.sock")
+    );
+    assert_eq!(pick_pipe(&[], None, "default"), None);
+}
+
+#[cfg(windows)]
+#[test]
+fn plain_paths_lose_the_verbatim_prefix() {
+    assert_eq!(plain_path(std::path::Path::new(r"\\?\C:\work")), r"C:\work");
+    assert_eq!(
+        plain_path(std::path::Path::new(r"\\?\UNC\host\share\work")),
+        r"\\host\share\work"
+    );
+    assert_eq!(plain_path(std::path::Path::new(r"C:\work")), r"C:\work");
+}
+
+#[cfg(windows)]
+#[test]
+fn run_params_carry_the_env_without_a_parent() {
+    let mut vars = std::collections::BTreeMap::new();
+    vars.insert("AGENT_BERTH_DELEGATOR".into(), "x".into());
+    let cmd = ["claude".to_string(), "--resume".to_string()];
+    let params = run_params("claude", std::path::Path::new(r"C:\work"), &cmd, &vars);
+    assert_eq!(params["name"], "claude");
+    assert_eq!(params["cwd"], r"C:\work");
+    assert_eq!(params["env"]["AGENT_BERTH_DELEGATOR"], "x");
+    assert_eq!(params["no_parent"], true);
+    assert_eq!(params["argv"][1], "--resume");
 }
