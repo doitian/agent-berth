@@ -2,6 +2,13 @@
 
 All notable changes to this project are documented in this file.
 
+## [4.4.0](https://github.com/doitian/agent-berth/releases/tag/v4.4.0) - 2026-12-21
+
+### Added
+
+- Support herdr-core terminals on Windows ([3a04a4e](https://github.com/doitian/agent-berth/commit/3a04a4efd12751358e773b8a08a29ccb2739ab98))
+- Add omp and agy providers ([d5158a2](https://github.com/doitian/agent-berth/commit/d5158a2cebc573949848f2c402929529d2567e70))
+
 ## [4.3.0](https://github.com/doitian/agent-berth/releases/tag/v4.3.0) - 2026-12-11
 
 ### Added
