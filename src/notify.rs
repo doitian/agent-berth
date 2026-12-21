@@ -10,7 +10,14 @@ use crate::providers;
 pub fn run(ctx: &AppContext, provider: String) -> Result<()> {
     let payload: Value = serde_json::from_reader(io::stdin().lock())
         .context("notify payload must be a JSON object on stdin")?;
-    send_payload(ctx, provider, payload)
+    let reply = providers::lookup(&provider)
+        .and_then(|p| p.hooks())
+        .and_then(|hooks| hooks.hook_output());
+    send_payload(ctx, provider, payload)?;
+    if let Some(reply) = reply {
+        println!("{reply}");
+    }
+    Ok(())
 }
 
 pub fn send_payload(ctx: &AppContext, provider: String, mut payload: Value) -> Result<()> {

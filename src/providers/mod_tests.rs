@@ -165,11 +165,20 @@ fn install_and_uninstall_are_idempotent() {
         provider.uninstall(&ctx).unwrap();
         provider.uninstall(&ctx).unwrap();
     }
+    let agy =
+        fs::read_to_string(ctx.gemini_dir.join("config").join("hooks.json")).unwrap_or_default();
+    assert!(!agy.contains("notify --provider agy"));
     let claude =
         fs::read_to_string(ctx.claude_config_dir.join("settings.json")).unwrap_or_default();
     assert!(!claude.contains("notify --provider claude"));
     assert!(!ctx.opencode_plugin_dir().join("agent-berth.js").exists());
     assert!(!ctx.opencode_plugin_dir().join("agent-berth-v2.js").exists());
+    assert!(
+        !ctx.omp_dir
+            .join("extensions")
+            .join("agent-berth.ts")
+            .exists()
+    );
     assert!(
         !ctx.pi_dir
             .join("extensions")
@@ -189,6 +198,7 @@ fn install_and_uninstall_are_idempotent() {
 
 #[test]
 fn resume_commands_match_providers() {
+    assert_eq!(resume_cmd("agy", "abc"), ["agy", "--resume", "abc"]);
     assert_eq!(resume_cmd("claude", "abc"), ["claude", "--resume", "abc"]);
     assert_eq!(resume_cmd("codex", "abc"), ["codex", "resume", "abc"]);
     assert_eq!(resume_cmd("grok", "abc"), ["grok", "--resume", "abc"]);
@@ -200,6 +210,7 @@ fn resume_commands_match_providers() {
         resume_cmd("opencode", "abc"),
         ["opencode", "--session", "abc"]
     );
+    assert_eq!(resume_cmd("omp", "abc"), ["omp", "--resume", "abc"]);
     assert_eq!(resume_cmd("pi", "abc"), ["pi", "--session", "abc"]);
     assert_eq!(resume_cmd("dsh", "abc"), ["dsh", "tui", "--resume", "abc"]);
 }
@@ -227,12 +238,17 @@ fn log_roots_cover_local_providers_only() {
         std::path::Path::new("/bin/agent-berth"),
     );
     let root = |name: &str| lookup(name).unwrap().log().map(|log| log.root(&ctx));
+    assert_eq!(
+        root("agy"),
+        Some(ctx.gemini_dir.join("antigravity-cli").join("brain"))
+    );
     assert_eq!(root("claude"), Some(ctx.claude_config_dir.join("projects")));
     assert_eq!(
         root("codebuddy"),
         Some(ctx.codebuddy_config_dir.join("projects"))
     );
     assert_eq!(root("codex"), Some(ctx.codex_home.join("sessions")));
+    assert_eq!(root("omp"), Some(ctx.omp_dir.join("sessions")));
     assert_eq!(root("pi"), Some(ctx.pi_dir.join("sessions")));
     assert_eq!(root("dsh"), Some(ctx.dsh_home.join("sessions")));
     assert_eq!(root("opencode"), None);

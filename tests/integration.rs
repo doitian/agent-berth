@@ -61,6 +61,147 @@ fn client_command(sandbox: &Sandbox, executable: &Path) -> std::process::Command
 }
 
 #[test]
+fn agy_hooks_emit_json_response_and_report_lifecycle_and_transcript() {
+    let mut sandbox = Sandbox::new();
+    sandbox.start();
+    let pid = std::process::id();
+    let logs_dir = sandbox
+        .root
+        .path()
+        .join("gemini/antigravity-cli/brain/conv-42/.system_generated/logs");
+    fs::create_dir_all(&logs_dir).unwrap();
+    let compact = logs_dir.join("transcript.jsonl");
+    let full = logs_dir.join("transcript_full.jsonl");
+    fs::write(
+        &compact,
+        format!(
+            "{}\n",
+            json!({"step_index": 0, "type": "USER_INPUT", "content": "truncated"})
+        ),
+    )
+    .unwrap();
+    fs::write(
+        &full,
+        format!(
+            "{}\n{}\n{}\n{}\n",
+            json!({
+                "step_index": 0,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "status": "DONE",
+                "content": "<USER_REQUEST>\nFix parser bug\n</USER_REQUEST>"
+            }),
+            json!({
+                "step_index": 1,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "tool_calls": [{"name": "run_command", "args": {"CommandLine": "cargo test"}}]
+            }),
+            json!({
+                "step_index": 2,
+                "source": "MODEL",
+                "type": "GENERIC",
+                "status": "DONE",
+                "content": "Created At: 2026-12-21T00:00:00Z\nCompleted At: 2026-12-21T00:00:01Z\nok"
+            }),
+            json!({
+                "step_index": 3,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "content": "Parser bug is fixed."
+            }),
+        ),
+    )
+    .unwrap();
+
+    let send = |payload: Value| -> String {
+        let mut child = sandbox
+            .berth()
+            .args(["notify", "--provider", "agy"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        serde_json::to_writer(child.stdin.take().unwrap(), &payload).unwrap();
+        let output = support::finish(child);
+        assert!(output.status.success());
+        String::from_utf8(output.stdout).unwrap()
+    };
+
+    let stdout = send(json!({
+        "conversationId": "conv-42",
+        "hookEventName": "PreInvocation",
+        "invocationNum": 0,
+        "lastUserInput": "<USER_REQUEST>\nFix parser bug\n</USER_REQUEST>",
+        "transcriptPath": compact,
+        "cwd": sandbox.project(),
+        "pid": pid,
+    }));
+    assert_eq!(stdout, "{}\n");
+
+    let sessions = sandbox.sessions(false);
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0]["provider"], "agy");
+    assert_eq!(sessions[0]["session_id"], "conv-42");
+    assert_eq!(sessions[0]["status"], "running");
+    assert_eq!(sessions[0]["title"], "Fix parser bug");
+    assert_eq!(
+        sessions[0]["cmdline"],
+        json!(["agy", "--resume", "conv-42"])
+    );
+
+    send(json!({
+        "conversationId": "conv-42",
+        "hookEventName": "PreToolUse",
+        "toolCall": {"id": "c1", "name": "ask_question", "args": {}},
+        "pid": pid,
+    }));
+    assert_eq!(sandbox.sessions(false)[0]["status"], "waiting");
+
+    send(json!({
+        "conversationId": "conv-42",
+        "hookEventName": "PostToolUse",
+        "toolCall": {"id": "c1", "name": "ask_question", "args": {}},
+        "pid": pid,
+    }));
+    assert_eq!(sandbox.sessions(false)[0]["status"], "running");
+
+    send(json!({
+        "conversationId": "conv-42",
+        "hookEventName": "Stop",
+        "fullyIdle": true,
+        "terminationReason": "NO_TOOL_CALL",
+        "pid": pid,
+    }));
+    assert_eq!(sandbox.sessions(false)[0]["status"], "done");
+    assert_eq!(sandbox.sessions(false)[0]["turns_ended"], 1);
+
+    let list_out = success(sandbox.berth().args(["list", "--json"]));
+    let listed: Vec<Value> = serde_json::from_slice(&list_out.stdout).unwrap();
+    let id = listed[0]["id"].as_str().unwrap();
+
+    let final_out = success(sandbox.berth().args(["logs", id, "--final"]));
+    assert_eq!(
+        String::from_utf8_lossy(&final_out.stdout).trim(),
+        "Parser bug is fixed."
+    );
+
+    let brief_out = success(
+        sandbox
+            .berth()
+            .args(["logs", id, "--turns", "1", "--tools", "brief"]),
+    );
+    let brief_text = String::from_utf8_lossy(&brief_out.stdout);
+    assert!(
+        brief_text.contains("Tool: run_command cargo test"),
+        "{brief_text}"
+    );
+}
+
+#[test]
 fn hook_clients_report_lifecycle_over_ipc() {
     let mut sandbox = Sandbox::new();
     sandbox.start();
@@ -576,7 +717,7 @@ fn codex_titles_refresh_from_index_without_hook_events() {
 fn plugin_clients_report_snapshots_and_blocking_over_ipc() {
     let mut sandbox = Sandbox::new();
     sandbox.start();
-    for provider in ["opencode", "pi"] {
+    for provider in ["omp", "opencode", "pi"] {
         sandbox.notify(
             provider,
             json!({
@@ -664,16 +805,28 @@ fn setup_installs_all_hooks_in_disposable_client_homes() {
     let sandbox = Sandbox::new();
     success(sandbox.berth().args(["setup", "--no-service"]));
     for (provider, file) in [
+        ("agy", "gemini/config/hooks.json"),
         ("claude", "claude/settings.json"),
         ("codebuddy", "codebuddy/settings.json"),
         ("codex", "codex/hooks.json"),
         ("grok", "grok/hooks/agent-berth.json"),
         ("dsh", "dsh/agent-berth/plugin.mjs"),
+        ("omp", "omp/extensions/agent-berth.ts"),
         ("opencode", "config/opencode/plugins/agent-berth.js"),
         ("pi", "pi/extensions/agent-berth.ts"),
     ] {
         let contents = fs::read_to_string(sandbox.root.path().join(file)).unwrap();
-        if matches!(provider, "claude" | "codebuddy" | "codex" | "grok") {
+        if provider == "agy" {
+            let config: Value = serde_json::from_str(&contents).unwrap();
+            let command = config["agent-berth"]["SessionStart"][0]["command"]
+                .as_str()
+                .unwrap();
+            let binary = command
+                .strip_suffix(" notify --provider agy")
+                .unwrap()
+                .trim_matches('"');
+            assert_eq!(Path::new(binary), support::berth_bin());
+        } else if matches!(provider, "claude" | "codebuddy" | "codex" | "grok") {
             let config: Value = serde_json::from_str(&contents).unwrap();
             let command = config["hooks"]["SessionStart"][0]["hooks"][0]["command"]
                 .as_str()
@@ -736,6 +889,51 @@ fn resume_passes_namespace_and_config_to_every_tmux_command() {
     assert!(
         logs.iter()
             .any(|log| log.ends_with("\n--\ncodex\nresume\nresume-session"))
+    );
+}
+
+#[test]
+fn omp_resumes_with_omp_resume_and_disambiguates_self_identity() {
+    let mut sandbox = Sandbox::new();
+    sandbox.start();
+    sandbox.notify(
+        "omp",
+        json!({
+            "id": "omp-reporter",
+            "cwd": sandbox.project(),
+            "status": {"omp-session": "busy"},
+            "titles": {"omp-session": "Fix omp support"},
+        }),
+    );
+    let expected_id = stable_id(&sandbox, "omp", "omp-session");
+
+    let session_file = sandbox
+        .root
+        .path()
+        .join("omp/sessions/--project--/2026_omp-session.jsonl");
+    let output = success(
+        sandbox
+            .berth()
+            .env("PI_SESSION_ID", "omp-session")
+            .env("PI_SESSION_FILE", &session_file)
+            .arg("self"),
+    );
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), expected_id);
+
+    let output = success(
+        sandbox
+            .berth()
+            .env("PI_SESSION_ID", "omp-session")
+            .arg("self"),
+    );
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), expected_id);
+
+    success(sandbox.berth().arg("resume"));
+    let logs = recorded(&sandbox.root.path().join("tmux-log"), "txt");
+    assert!(
+        logs.iter()
+            .any(|log| log.ends_with("\n--\nomp\n--resume\nomp-session")),
+        "{logs:?}"
     );
 }
 

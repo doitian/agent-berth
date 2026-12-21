@@ -380,7 +380,7 @@ fn bounds_text_and_removes_terminal_controls() {
 #[test]
 fn discovers_only_transcripts_with_matching_session_identity() {
     let dir = tempfile::tempdir().unwrap();
-    for provider in ["claude", "codebuddy", "codex", "pi"] {
+    for provider in ["claude", "codebuddy", "codex", "omp", "pi"] {
         let path = dir.path().join(match provider {
             "claude" | "codebuddy" => "s.jsonl",
             "codex" => "rollout-date-s.jsonl",
@@ -394,17 +394,51 @@ fn discovers_only_transcripts_with_matching_session_identity() {
         };
         std::fs::write(&path, "{\"sessionId\":\"other\"}\n").unwrap();
         assert!(locate(&source).is_none());
-        let header = match provider {
-            "claude" | "codebuddy" => json!({"sessionId":"s"}),
-            "codex" => json!({"type":"session_meta","payload":{"id":"s"}}),
-            _ => json!({"type":"session","version":3,"id":"s"}),
+        let body = match provider {
+            "claude" | "codebuddy" => format!("{}\n", json!({"sessionId":"s"})),
+            "codex" => format!("{}\n", json!({"type":"session_meta","payload":{"id":"s"}})),
+            "omp" => format!(
+                "{}\n{}\n",
+                json!({"type":"title","v":1,"title":"Task","updatedAt":"t","pad":"   "}),
+                json!({"type":"session","version":3,"id":"s"}),
+            ),
+            _ => format!("{}\n", json!({"type":"session","version":3,"id":"s"})),
         };
-        std::fs::write(&path, format!("{header}\n")).unwrap();
+        std::fs::write(&path, body).unwrap();
         assert_eq!(locate(&source), Some(path));
         let mut child = source.clone();
         child.session_id = "s:child".into();
         assert!(locate(&child).is_none());
+        std::fs::remove_file(locate(&source).unwrap()).unwrap();
     }
+
+    let agy_logs = dir
+        .path()
+        .join("agy-root")
+        .join("conv-1")
+        .join(".system_generated")
+        .join("logs");
+    std::fs::create_dir_all(&agy_logs).unwrap();
+    let agy_path = agy_logs.join("transcript_full.jsonl");
+    std::fs::write(
+        &agy_path,
+        "{\"step_index\":0,\"type\":\"USER_INPUT\",\"content\":\"hi\"}\n",
+    )
+    .unwrap();
+    let agy_source = Source {
+        provider: "agy".into(),
+        session_id: "conv-1".into(),
+        path: None,
+        root: Some(dir.path().join("agy-root")),
+    };
+    assert_eq!(locate(&agy_source), Some(agy_path));
+    assert!(
+        locate(&Source {
+            session_id: "conv-2".into(),
+            ..agy_source
+        })
+        .is_none()
+    );
 }
 
 #[test]
@@ -429,9 +463,11 @@ fn unavailable_and_read_errors_are_distinct_and_recoverable() {
 
 #[test]
 fn supports_covers_exactly_the_parseable_providers() {
+    assert!(supports("agy"));
     assert!(supports("claude"));
     assert!(supports("codebuddy"));
     assert!(supports("codex"));
+    assert!(supports("omp"));
     assert!(supports("pi"));
     assert!(supports("dsh"));
     for provider in ["grok", "opencode", "unknown"] {

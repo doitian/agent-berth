@@ -13,8 +13,8 @@ tmux, authentication, or model request is needed for the default suite.
 
 Coverage includes:
 
-- Claude, CodeBuddy, Codex, and Grok hook lifecycle transitions, including session removal.
-- OpenCode and Pi snapshots, blocking, and replacement of previous snapshots.
+- Antigravity CLI, Claude, CodeBuddy, Codex, and Grok hook lifecycle transitions, including session removal.
+- Oh My Pi, OpenCode, and Pi snapshots, blocking, and replacement of previous snapshots.
 - Two concurrent agent-berth servers with separate endpoints and databases, duplicate
   server rejection, offline reads, and persistence after a server restart.
 - Hook installation into disposable configuration directories for all providers.
@@ -25,11 +25,13 @@ Coverage includes:
 
 ## Plugin lifecycle tests
 
-Run `node --test tests/opencode-v2.test.mjs` or `mise run test:plugins`
-with Node.js 18 or newer. These tests execute the OpenCode 2 reporter with
-synthetic events and captured heartbeats, without an agent client or model.
-They cover success, failure, and all interruption reasons for root and child
-sessions while the reporter stays alive. CI runs them alongside the Rust suite.
+Run `node --test tests/omp.test.mjs tests/opencode-v2.test.mjs tests/dsh.test.mjs`
+or `mise run test:plugins` with Node.js 18 or newer. These tests execute the Oh
+My Pi extension, OpenCode 2 reporter, and DeepSeek Harness plugin with synthetic
+events and captured heartbeats, without an agent client or model. They cover
+turn continuations, subagent filtering, interactive blockers, session switches,
+title refreshes, archive handling, and interruption reasons while the reporters
+stay alive. CI runs them alongside the Rust suite.
 
 ## Real tmux / psmux
 

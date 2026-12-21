@@ -3,8 +3,9 @@
 Monitor coding agents and resume their sessions.
 
 agent-berth runs a small background server that tracks the status of your AI
-coding agent sessions — Claude Code, CodeBuddy, Codex, DeepSeek Harness, Grok,
-OpenCode, and Pi — through hooks installed into each agent. When the server or
+coding agent sessions — Antigravity CLI, Claude Code, CodeBuddy, Codex,
+DeepSeek Harness, Grok, Oh My Pi, OpenCode, and Pi — through hooks installed
+into each agent. When the server or
 the host restarts, it can resume the sessions you were working on, each in its
 own terminal: a tmux window grouped by working directory, or a herdr-core
 terminal.
@@ -107,14 +108,16 @@ to a one-line clue (`Tool: Read`, `Thinking: …`); press `t` for full details.
 CLI sessions
 fall back to the same conversation preview when no front tmux pane shows
 their output — no pane at all, or the pane hosts the session only as a
-background tab — if the provider supports transcripts (Claude, CodeBuddy,
-Codex, and Pi).
+background tab — if the provider supports transcripts (Antigravity CLI, Claude,
+CodeBuddy, Codex, DeepSeek Harness, Oh My Pi, and Pi).
 
 Conversation previews follow the transcript path reported by agent hooks. For
 already-running sessions, agent-berth also looks for a matching session file
-under `CLAUDE_CONFIG_DIR/projects`, `CODEBUDDY_CONFIG_DIR/projects`,
-`CODEX_HOME/sessions`, or `PI_CODING_AGENT_DIR/sessions` (using the default
-provider directories when these variables are unset). If no transcript can
+under `ANTIGRAVITY_GEMINI_DIR/antigravity-cli/brain`,
+`CLAUDE_CONFIG_DIR/projects`, `CODEBUDDY_CONFIG_DIR/projects`,
+`CODEX_HOME/sessions`, `DSH_HOME/sessions`, `OMP_CODING_AGENT_DIR/sessions`, or
+`PI_CODING_AGENT_DIR/sessions` (using the default provider directories when
+these variables are unset). If no transcript can
 be located, the preview waits for a hook to provide its path. Run `setup` to
 install hooks, then send a prompt in the session.
 
@@ -205,9 +208,10 @@ and native session ID, so it survives restarts and database rebuilds. Commands
 that take patterns (`attach`, `resume`, `rm`, `search`, `logs`) also match the ID; for
 example, `agent-berth attach <id>` focuses a pane without opening the picker.
 An agent prints its own ID with `agent-berth self` (the session's JSON with
-`--json`), derived from the provider's shell-tool environment — Claude Code's
-`CLAUDE_CODE_SESSION_ID`, CodeBuddy's `CODEBUDDY_SESSION_ID`, or Pi's
-`PI_SESSION_ID` — or from the session shown
+`--json`), derived from the provider's shell-tool environment — Antigravity
+CLI's `ANTIGRAVITY_CONVERSATION_ID`, Claude Code's `CLAUDE_CODE_SESSION_ID`,
+CodeBuddy's `CODEBUDDY_SESSION_ID`, Oh My Pi's `PI_SESSION_ID` +
+`PI_SESSION_FILE`, or Pi's `PI_SESSION_ID` — or from the session shown
 in `$TMUX_PANE`. A Claude Code subagent shares its parent's environment, so
 `self` inside one names the parent session, not the `<session>:<agent>` key
 its hooks report.
@@ -221,8 +225,8 @@ process has ended.
 `search --tmux-pane <pane-id>` finds the agent a pane shows right now, such as
 the pane id printed by `new` or `"$TMUX_PANE"` inside a pane. It matches only
 the session the pane displays: an OpenCode 2 TUI hosting several sessions
-matches its front tab. OpenCode 1 and Pi do not report which of their
-sessions is in front, so the pane matches every session that process has
+matches its front tab. OpenCode 1, Oh My Pi, and Pi do not report which of
+their sessions is in front, so the pane matches every session that process has
 opened, newest first. A freshly started agent appears once its first hook or
 plugin report arrives.
 
@@ -256,8 +260,9 @@ turns, each starting with a prompt and holding the agent's work on it:
   `final` reply, `complete` flag, and entries. A transcript read from a tmux
   pane has no turns and prints `"structured": false` with its text.
 
-Claude, CodeBuddy, Codex, DeepSeek Harness, Pi, and OpenCode transcripts have
-turns. A tmux pane capture does not, so there `--final` and `--turns` print its
+Antigravity CLI, Claude, CodeBuddy, Codex, DeepSeek Harness, Oh My Pi, Pi, and
+OpenCode transcripts have turns. A tmux pane capture does not, so there
+`--final` and `--turns` print its
 last 40 lines, or the last `--tail` lines, and say so on stderr.
 
 ```sh
@@ -266,8 +271,8 @@ agent-berth logs 4wqecx --turns 1 --tools brief
 agent-berth logs 4wqecx --final --json | jq -r '.turns[0].final'
 ```
 
-Claude, CodeBuddy, Codex, and Pi transcripts come from their local JSONL
-session files. DeepSeek Harness appends one too, under
+Antigravity CLI, Claude, CodeBuddy, Codex, Oh My Pi, and Pi transcripts come
+from their local JSONL session files. DeepSeek Harness appends one too, under
 `$DSH_HOME/sessions/<cwd>/<session-id>/session.v4.jsonl.zstd`, compressed as a
 sequence of zstd frames, one per write; agent-berth decodes the frames in order
 and keeps the complete ones when the last is still being written. OpenCode
@@ -287,8 +292,9 @@ own CLI when
 that CLI can hand a message to the running session: Codex goes through
 `codex queue --thread <id> --message`, which targets the shared app-server the
 session is attached to, and OpenCode goes through its prompt API on the shared
-background server. Claude, CodeBuddy, Grok, and Pi have no command that reaches
-an already-running session, so the message is typed into the tmux pane running
+background server. Antigravity CLI, Claude, CodeBuddy, Grok, Oh My Pi, and Pi
+have no command that reaches an already-running session, so the message is typed
+into the tmux pane running
 it with `tmux send-keys`: `-l` keeps the text literal, each newline is inserted
 with `C-j`, and a final Enter submits it. The session must be the active
 program in the pane; a session that is only a background tab is rejected.
@@ -318,10 +324,11 @@ session ends a turn and prints one word on stdout, with the reason on stderr:
 default is `10m`).
 
 Every session carries monotonic `turns_started` and `turns_ended` counts in
-`list --json`, `search --json`, and `self --json`. Hook providers (Claude,
-CodeBuddy, Codex, Grok) count a start when a turn becomes `running` or
-`waiting` and an end on each Stop hook; plugin providers (DeepSeek Harness,
-OpenCode, Pi) count the busy/idle edges between their reports. Unlike `status`,
+`list --json`, `search --json`, and `self --json`. Hook providers (Antigravity
+CLI, Claude, CodeBuddy, Codex, Grok) count a start when a turn becomes `running`
+or `waiting` and an end on each Stop hook; plugin providers (DeepSeek Harness,
+Oh My Pi, OpenCode, Pi) count the busy/idle edges between their reports. Unlike
+`status`,
 which only holds the latest level, the counts show a turn that began and ended
 between two looks, and they survive server restarts.
 
@@ -408,8 +415,9 @@ would start.
 
 The hooks installed by `setup` call `agent-berth notify` on agent events
 (session start, prompt submit, tool use, permission requests, stop, session
-end). Agents that load plugins instead of hooks — DeepSeek Harness, OpenCode,
-and Pi — get one installed the same way, and it reports each session's status
+end). Agents that load plugins instead of hooks — DeepSeek Harness, Oh My Pi,
+OpenCode, and Pi — get one installed the same way, and it reports each
+session's status
 on a heartbeat. The DeepSeek Harness plugin is written to
 `$DSH_HOME/agent-berth/plugin.mjs` and inserted by a row in
 `$DSH_HOME/cordis.patch.yml`, the patch layer the Harness composes into every
@@ -454,8 +462,9 @@ usual. `tui --tmux` and `attach --session` remain tmux-only.
 | `AGENT_BERTH_TMUX_SOCKET` | Add `tmux -L <name>` to every tmux invocation |
 | `AGENT_BERTH_TMUX_CONFIG` | Add `tmux -f <path>` to every tmux invocation |
 
-Provider config locations honor `CLAUDE_CONFIG_DIR`, `CODEBUDDY_CONFIG_DIR`,
-`CODEX_HOME`, `DSH_HOME`, `GROK_HOME`, and `PI_CODING_AGENT_DIR`.
+Provider config locations honor `ANTIGRAVITY_GEMINI_DIR`, `CLAUDE_CONFIG_DIR`,
+`CODEBUDDY_CONFIG_DIR`, `CODEX_HOME`, `DSH_HOME`, `GROK_HOME`,
+`OMP_CODING_AGENT_DIR`, and `PI_CODING_AGENT_DIR`.
 
 ## Development
 

@@ -317,7 +317,15 @@ pub fn apply_event(
 }
 
 pub fn session_key(payload: &serde_json::Value) -> Option<String> {
-    let sid = string_field(payload, &["session_id", "sessionId"]);
+    let sid = string_field(
+        payload,
+        &[
+            "session_id",
+            "sessionId",
+            "conversationId",
+            "conversation_id",
+        ],
+    );
     let agent = string_field(payload, &["agent_id", "agentId"]);
     match (sid, agent) {
         (Some(sid), Some(agent)) => Some(format!("{sid}:{agent}")),
@@ -385,6 +393,13 @@ pub fn cwd_field(payload: &serde_json::Value) -> Option<String> {
             "directory",
         ],
     )
+    .or_else(|| {
+        payload
+            .get("workspacePaths")
+            .and_then(serde_json::Value::as_array)?
+            .iter()
+            .find_map(|item| item.as_str().filter(|path| !path.is_empty()))
+    })
     .map(str::to_string)
 }
 

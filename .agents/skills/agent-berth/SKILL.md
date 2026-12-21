@@ -1,6 +1,6 @@
 ---
 name: agent-berth
-description: Start, monitor, message, and stop coding agents (Claude Code, Codex, Grok, OpenCode, Pi) running in tmux through the agent-berth CLI, and read the DeepSeek Harness sessions the app runs. Use when delegating a task to another agent, checking whether a delegated agent has finished, reading its output, sending it follow-up instructions, replying to the agent that delegated to you, or stopping a delegate.
+description: Start, monitor, message, and stop coding agents (Antigravity CLI, Claude Code, Codex, Grok, Oh My Pi, OpenCode, Pi) running in tmux through the agent-berth CLI, and read the DeepSeek Harness sessions the app runs. Use when delegating a task to another agent, checking whether a delegated agent has finished, reading its output, sending it follow-up instructions, replying to the agent that delegated to you, or stopping a delegate.
 ---
 
 # Managing agents with agent-berth
@@ -31,11 +31,13 @@ id=$(agent-berth new --wait claude --permission-mode bypassPermissions "Fix the 
 
   | Agent | Reference |
   | --- | --- |
+  | Antigravity CLI | [references/agy.md](references/agy.md) |
   | Claude Code | [references/claude.md](references/claude.md) |
   | Codex | [references/codex.md](references/codex.md) |
   | OpenCode | [references/opencode.md](references/opencode.md) |
   | Grok | [references/grok.md](references/grok.md) |
   | CodeBuddy Code | [references/codebuddy.md](references/codebuddy.md) |
+  | Oh My Pi | [references/omp.md](references/omp.md) |
   | Pi | [references/pi.md](references/pi.md) |
 
 - Pass the task as the initial prompt. Never use one-shot modes such as
@@ -119,8 +121,9 @@ agent-berth send --wait "$id" "Also update the changelog, then stop."   # delive
   with the same words and exit codes, so a quick reply is not missed.
 - Send a follow-up only after the previous turn ended. A message sent to a
   `running` agent is queued for after the turn by Claude Code, Codex, and
-  OpenCode, and typed into the pane with an unverified result for Grok and
-  Pi; `wait` then reports the current turn's end first.
+  OpenCode, and typed into the pane with an unverified result for Antigravity
+  CLI, Grok, Oh My Pi, and Pi; `wait` then reports the current turn's end
+  first.
 - `send` refuses a `waiting` session, whose dialog the text would answer.
 - A message from a tracked agent starts with
   `[agent-berth message from <id> (<provider>)]` and a blank line, so the
@@ -129,8 +132,10 @@ agent-berth send --wait "$id" "Also update the changelog, then stop."   # delive
 ## 4. Identify yourself and reply
 
 Inside an agent, `agent-berth self` prints that agent's id, read from the
-provider's environment (Claude Code's `CLAUDE_CODE_SESSION_ID`, Pi's
-`PI_SESSION_ID`) or from `$TMUX_PANE`. A Claude Code subagent shares its
+provider's environment (Antigravity CLI's `ANTIGRAVITY_CONVERSATION_ID`, Claude
+Code's `CLAUDE_CODE_SESSION_ID`, Oh My Pi's `PI_SESSION_ID` +
+`PI_SESSION_FILE`, Pi's `PI_SESSION_ID`) or from `$TMUX_PANE`. A Claude Code
+subagent shares its
 parent's environment, so `self` there names the parent session.
 
 ```sh
@@ -165,7 +170,7 @@ reading:
 | --- | --- |
 | `id` | Stable session id that every command takes |
 | `status` | `running`, `waiting`, `done`, or `idle` |
-| `provider` | `claude`, `codex`, `grok`, `opencode`, `pi`, or `dsh` |
+| `provider` | `agy`, `claude`, `codebuddy`, `codex`, `dsh`, `grok`, `omp`, `opencode`, or `pi` |
 | `title`, `memo`, `cwd` | Detected title, user-set note, and working directory |
 | `tmux_pane` | `id`, `session`, `window`, `window_name`, `path`, and `pid` of the pane; absent when none shows the session |
 | `turns_ended` | Monotonic count of finished turns, which `wait` compares with `--after` |
@@ -180,8 +185,8 @@ reading:
   run `agent-berth doctor`. Hooks may be missing, the server may be stopped,
   or a Codex or Grok agent has no prompt yet. Once the agent has reported,
   `agent-berth search --tmux-pane "%N" --json` returns the session the pane
-  shows now; OpenCode 1 and Pi do not report which session is in front, so
-  their pane matches every session the process opened, newest first.
+  shows now; OpenCode 1, Oh My Pi, and Pi do not report which session is in
+  front, so their pane matches every session the process opened, newest first.
 - `send` reports "is not the active session in a tmux pane" or "is in copy
   mode": bring the agent's tab to the front or leave copy mode; a missing
   `tmux_pane` in `agent-berth search "$id" --json` means the pane is gone.

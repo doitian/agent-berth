@@ -97,12 +97,14 @@ impl Sandbox {
             ("XDG_DATA_HOME", "data"),
             ("XDG_CACHE_HOME", "cache"),
             ("XDG_RUNTIME_DIR", "run"),
+            ("ANTIGRAVITY_GEMINI_DIR", "gemini"),
             ("CLAUDE_CONFIG_DIR", "claude"),
             ("CLAUDE_DESKTOP_SESSIONS", "claude-desktop"),
             ("CODEBUDDY_CONFIG_DIR", "codebuddy"),
             ("CODEX_HOME", "codex"),
             ("GROK_HOME", "grok"),
             ("DSH_HOME", "dsh"),
+            ("OMP_CODING_AGENT_DIR", "omp"),
             ("PI_CODING_AGENT_DIR", "pi"),
             ("PSMUX_DATA_DIR", "psmux"),
             ("TEMP", "tmp"),
@@ -118,11 +120,13 @@ impl Sandbox {
         fs::create_dir(&bin).unwrap();
         let fixture = fixture();
         for name in [
+            "agy",
             "claude",
             "codebuddy",
             "codex",
             "fzf",
             "grok",
+            "omp",
             "opencode",
             "pi",
             "tmux",

@@ -1106,9 +1106,9 @@ fn touch_session(session: &mut AgentSession, payload: &Value, provider: &str) {
     // Child hooks may carry the parent's transcript_path. Never show it as the
     // child's conversation; use the explicitly supplied child transcript instead.
     let keys: &[&str] = if session.parent_id.is_some() {
-        &["agent_transcript_path"]
+        &["agent_transcript_path", "agentTranscriptPath"]
     } else {
-        &["transcript_path"]
+        &["transcript_path", "transcriptPath"]
     };
     if crate::transcript::supports(provider)
         && let Some(path) = string_field(payload, keys).filter(|path| !path.is_empty())

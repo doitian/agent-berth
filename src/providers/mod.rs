@@ -12,23 +12,27 @@ use crate::status::{AgentSession, Source};
 use crate::store::ListedSession;
 use crate::transcript::{self, Conversation, Record};
 
+mod agy;
 mod claude;
 mod codebuddy;
 mod codex;
 mod dsh;
 mod grok;
+mod omp;
 mod opencode;
 mod pi;
 
 /// Every supported agent. Adding a provider means implementing [`Provider`]
 /// and its supertraits, overriding the hub defaults it supports natively, and
 /// listing it here.
-static ALL: [&dyn Provider; 7] = [
+static ALL: [&dyn Provider; 9] = [
+    &agy::Agy,
     &claude::Claude,
     &codebuddy::CodeBuddy,
     &codex::Codex,
     &dsh::Dsh,
     &grok::Grok,
+    &omp::Omp,
     &opencode::Opencode,
     &pi::Pi,
 ];
@@ -140,6 +144,12 @@ pub trait HookEvents {
     /// Adds details only the hook process can see, such as its environment,
     /// before the payload leaves for the long-lived server.
     fn enrich(&self, _payload: &mut Value) {}
+
+    /// Standard output the agent expects back from a command hook, when an
+    /// empty response would fail its parser.
+    fn hook_output(&self) -> Option<&'static str> {
+        None
+    }
 }
 
 /// Status and metadata the agent keeps outside its hooks.

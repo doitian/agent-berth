@@ -14,11 +14,13 @@ pub struct Context {
     pub xdg_config_home: PathBuf,
     pub xdg_runtime_dir: PathBuf,
     pub state_dir: PathBuf,
+    pub gemini_dir: PathBuf,
     pub claude_config_dir: PathBuf,
     pub codebuddy_config_dir: PathBuf,
     pub codex_home: PathBuf,
     pub grok_home: PathBuf,
     pub dsh_home: PathBuf,
+    pub omp_dir: PathBuf,
     pub pi_dir: PathBuf,
     pub appdata: Option<PathBuf>,
     pub berth_bin: PathBuf,
@@ -44,6 +46,7 @@ impl Context {
             .or_else(|| env_path("LOCALAPPDATA").map(|p| p.join(APP)))
             .unwrap_or_else(|| home.join(".local/state").join(APP));
         Ok(Self {
+            gemini_dir: env_path("ANTIGRAVITY_GEMINI_DIR").unwrap_or_else(|| home.join(".gemini")),
             claude_config_dir: env_path("CLAUDE_CONFIG_DIR")
                 .unwrap_or_else(|| home.join(".claude")),
             codebuddy_config_dir: env_path("CODEBUDDY_CONFIG_DIR")
@@ -51,6 +54,8 @@ impl Context {
             codex_home: env_path("CODEX_HOME").unwrap_or_else(|| home.join(".codex")),
             grok_home: env_path("GROK_HOME").unwrap_or_else(|| home.join(".grok")),
             dsh_home: env_path("DSH_HOME").unwrap_or_else(|| home.join(".dsh")),
+            omp_dir: env_path("OMP_CODING_AGENT_DIR")
+                .unwrap_or_else(|| home.join(".omp").join("agent")),
             pi_dir: env_path("PI_CODING_AGENT_DIR")
                 .unwrap_or_else(|| home.join(".pi").join("agent")),
             appdata: env_path("APPDATA"),
@@ -387,11 +392,13 @@ impl Context {
             xdg_config_home: root.join("config"),
             xdg_runtime_dir: root.join("run"),
             state_dir: root.join("state"),
+            gemini_dir: root.join("gemini"),
             claude_config_dir: root.join("claude"),
             codebuddy_config_dir: root.join("codebuddy"),
             codex_home: root.join("codex"),
             grok_home: root.join("grok"),
             dsh_home: root.join("dsh"),
+            omp_dir: root.join("omp"),
             pi_dir: root.join("pi"),
             appdata: Some(root.join("appdata")),
             berth_bin: bin.to_path_buf(),

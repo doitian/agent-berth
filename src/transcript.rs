@@ -217,14 +217,17 @@ pub(crate) fn shown_tools(tools: Tools, entry: &Entry, pending: &[&Entry]) -> To
 pub(crate) fn brief_input(input: &str) -> String {
     const KEYS: &[&str] = &[
         "command",
+        "CommandLine",
         "cmd",
         "file_path",
         "path",
+        "Path",
         "pattern",
         "query",
         "url",
         "description",
         "prompt",
+        "Prompt",
     ];
     let value: Option<Value> = serde_json::from_str(input).ok();
     let named = value.as_ref().and_then(|value| {

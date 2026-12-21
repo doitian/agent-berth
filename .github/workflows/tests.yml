@@ -47,7 +47,7 @@ jobs:
       - name: Run unit and integration tests
         run: mbx test --locked --no-fail-fast
       - name: Run plugin lifecycle tests
-        run: node --test tests/opencode-v2.test.mjs
+        run: node --test tests/omp.test.mjs tests/opencode-v2.test.mjs tests/dsh.test.mjs
       - name: Install tmux
         if: runner.os != 'Windows'
         run: |
