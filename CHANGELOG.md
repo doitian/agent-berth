@@ -2,6 +2,12 @@
 
 All notable changes to this project are documented in this file.
 
+## [4.4.1](https://github.com/doitian/agent-berth/releases/tag/v4.4.1) - 2026-12-22
+
+### Fixed
+
+- Fix dead CLI hook sessions staying active while running ([92d1138](https://github.com/doitian/agent-berth/commit/92d11384705dd216d7642bb21e9a08019449d64e))
+
 ## [4.4.0](https://github.com/doitian/agent-berth/releases/tag/v4.4.0) - 2026-12-21
 
 ### Added
