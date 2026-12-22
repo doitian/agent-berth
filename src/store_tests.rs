@@ -238,10 +238,65 @@ fn busy_session_without_process_is_resumable() {
             }),
         )
         .unwrap();
+    assert!(store.active().is_empty());
     let idle = Duration::from_secs(1200);
     let sessions = store.resumable(Some(idle));
     assert_eq!(sessions.len(), 1);
     assert_eq!(sessions[0].session_id, "abc");
+}
+
+#[test]
+fn dead_pid_makes_busy_cli_hook_session_inactive() {
+    let mut store = Store::default();
+    store
+        .update(
+            "agy",
+            serde_json::json!({
+                "conversationId": "dead-running",
+                "hookEventName": "PreInvocation",
+                "cwd": "/work",
+                "pid": 4294967295u64
+            }),
+        )
+        .unwrap();
+    store
+        .update(
+            "agy",
+            serde_json::json!({
+                "conversationId": "live-running",
+                "hookEventName": "PreInvocation",
+                "cwd": "/work",
+                "pid": std::process::id()
+            }),
+        )
+        .unwrap();
+    store
+        .update(
+            "agy",
+            serde_json::json!({
+                "conversationId": "no-pid-running",
+                "hookEventName": "PreInvocation",
+                "cwd": "/work"
+            }),
+        )
+        .unwrap();
+    store
+        .update(
+            "agy",
+            serde_json::json!({
+                "conversationId": "desktop-running",
+                "hookEventName": "PreInvocation",
+                "transcriptPath": "/Users/me/.gemini/antigravity/brain/desktop-running/.system_generated/logs/transcript.jsonl",
+                "pid": 4294967295u64
+            }),
+        )
+        .unwrap();
+
+    let active: Vec<String> = store.active().into_iter().map(|s| s.session_id).collect();
+    assert_eq!(
+        active,
+        vec!["desktop-running", "live-running", "no-pid-running"]
+    );
 }
 
 #[test]

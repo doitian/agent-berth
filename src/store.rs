@@ -1026,9 +1026,13 @@ impl ListedSession {
                 now_ms.saturating_sub(self.last_report_ms) <= PLUGIN_STALE.as_millis() as u64
             }
             SessionKind::Hook => {
-                self.status.is_busy()
-                    || self.pid.is_some_and(pid_alive)
-                    || (self.source == Source::Desktop && !self.exited)
+                if self.source == Source::Desktop {
+                    return true;
+                }
+                match self.pid {
+                    Some(pid) => pid_alive(pid),
+                    None => self.status.is_busy(),
+                }
             }
         }
     }
