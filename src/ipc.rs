@@ -50,10 +50,21 @@ pub fn ping(ctx: &AppContext) -> Result<()> {
 }
 
 pub fn notify(ctx: &AppContext, provider: String, payload: serde_json::Value) -> Result<()> {
-    match send(ctx, &Request::Notify { provider, payload })? {
+    match send(
+        ctx,
+        &Request::Notify {
+            provider,
+            payload,
+            persistent: false,
+        },
+    )? {
         Response::Ok { .. } => Ok(()),
         Response::Error { message } => bail!("{message}"),
     }
+}
+
+pub fn wake(ctx: &AppContext) {
+    let _ = connect(ctx, Duration::from_millis(250));
 }
 
 pub fn list(

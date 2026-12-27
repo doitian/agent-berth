@@ -1,6 +1,8 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::SystemTime;
 
 use anyhow::Result;
 use serde_json::{Value, json};
@@ -317,27 +319,60 @@ fn source_for(event: &Value, existing: Option<&AgentSession>) -> Source {
     existing.map(|session| session.source).unwrap_or_default()
 }
 
+fn is_uuid(s: &str) -> bool {
+    s.len() == 36
+        && s.bytes().enumerate().all(|(index, byte)| {
+            if matches!(index, 8 | 13 | 18 | 23) {
+                byte == b'-'
+            } else {
+                byte.is_ascii_hexdigit()
+            }
+        })
+}
+
 fn desktop_url(session_id: &str) -> Result<String> {
-    anyhow::ensure!(
-        session_id.len() == 36
-            && session_id.bytes().enumerate().all(|(index, byte)| {
-                if matches!(index, 8 | 13 | 18 | 23) {
-                    byte == b'-'
-                } else {
-                    byte.is_ascii_hexdigit()
-                }
-            }),
-        "invalid Codex desktop session ID"
-    );
+    anyhow::ensure!(is_uuid(session_id), "invalid Codex desktop session ID");
     Ok(format!("codex://threads/{session_id}"))
 }
 
-fn discover(ctx: &Context, sessions: &mut BTreeMap<String, AgentSession>) -> bool {
-    let mut changed = drop_archived(ctx, sessions);
-    let Ok(index) = std::fs::read_to_string(ctx.codex_home.join("session_index.jsonl")) else {
-        return changed;
+struct SessionIndexCache {
+    mtime: SystemTime,
+    len: u64,
+    titles: HashMap<String, String>,
+}
+
+static SESSION_INDEX_CACHE: OnceLock<Mutex<HashMap<PathBuf, SessionIndexCache>>> = OnceLock::new();
+
+type RolloutIdCache = HashMap<PathBuf, (SystemTime, u64, Option<String>)>;
+
+static ROLLOUT_ID_CACHE: OnceLock<Mutex<RolloutIdCache>> = OnceLock::new();
+
+fn with_session_index(path: &Path, f: impl FnOnce(&HashMap<String, String>)) {
+    let cache = SESSION_INDEX_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let meta = match std::fs::metadata(path) {
+        Ok(meta) => meta,
+        Err(_) => {
+            if let Ok(mut guard) = cache.lock() {
+                guard.remove(path);
+            }
+            return;
+        }
     };
-    let mut seen = HashSet::new();
+    let mtime = meta.modified().ok();
+    let len = meta.len();
+    if let Some(mtime) = mtime
+        && let Ok(guard) = cache.lock()
+        && let Some(entry) = guard.get(path)
+        && entry.mtime == mtime
+        && entry.len == len
+    {
+        f(&entry.titles);
+        return;
+    }
+    let Ok(index) = std::fs::read_to_string(path) else {
+        return;
+    };
+    let mut titles = HashMap::new();
     // The index is append-only; the last valid name for each session wins.
     for line in index.lines().rev() {
         let Ok(row) = serde_json::from_str::<Value>(line) else {
@@ -349,25 +384,54 @@ fn discover(ctx: &Context, sessions: &mut BTreeMap<String, AgentSession>) -> boo
         ) else {
             continue;
         };
-        if !seen.insert(id.to_string()) {
-            continue;
-        }
-        if let Some(session) = sessions.get_mut(id)
-            && session.title.as_deref() != Some(title)
-        {
-            session.title = Some(title.to_string());
-            changed = true;
-        }
+        titles
+            .entry(id.to_string())
+            .or_insert_with(|| title.to_string());
     }
+    f(&titles);
+    if let Some(mtime) = mtime
+        && let Ok(mut guard) = cache.lock()
+    {
+        guard.insert(path.to_path_buf(), SessionIndexCache { mtime, len, titles });
+    }
+}
+
+pub(crate) fn refresh_titles(ctx: &Context, sessions: &mut BTreeMap<String, AgentSession>) -> bool {
+    if sessions.is_empty() {
+        return false;
+    }
+    let mut changed = false;
+    with_session_index(&ctx.codex_home.join("session_index.jsonl"), |titles| {
+        for (id, session) in sessions.iter_mut() {
+            if let Some(title) = titles.get(id)
+                && session.title.as_deref() != Some(title.as_str())
+            {
+                session.title = Some(title.clone());
+                changed = true;
+            }
+        }
+    });
+    changed
+}
+
+fn discover(ctx: &Context, sessions: &mut BTreeMap<String, AgentSession>) -> bool {
+    let mut changed = drop_archived(ctx, sessions);
+    changed |= refresh_titles(ctx, sessions);
     changed
 }
 
 fn drop_archived(ctx: &Context, sessions: &mut BTreeMap<String, AgentSession>) -> bool {
+    if sessions.is_empty() {
+        return false;
+    }
     let archived = session_ids_in(&ctx.codex_home.join("archived_sessions"));
-    let known = {
+    let has_desktop = sessions.values().any(|s| s.source == Source::Desktop);
+    let known = if has_desktop {
         let mut ids = session_ids_in(&ctx.codex_home.join("sessions"));
         ids.extend(archived.iter().cloned());
         ids
+    } else {
+        HashSet::new()
     };
     let before = sessions.len();
     sessions.retain(|sid, session| {
@@ -401,7 +465,44 @@ fn collect_session_ids(root: &Path, ids: &mut HashSet<String>) {
     }
 }
 
+fn rollout_filename_session_id(path: &Path) -> Option<String> {
+    let stem = path.file_stem()?.to_str()?;
+    if stem.len() > 36
+        && stem.as_bytes()[stem.len() - 37] == b'-'
+        && is_uuid(&stem[stem.len() - 36..])
+    {
+        return Some(stem[stem.len() - 36..].to_string());
+    }
+    None
+}
+
 fn session_id_from_rollout(path: &Path) -> Option<String> {
+    if let Some(id) = rollout_filename_session_id(path) {
+        return Some(id);
+    }
+    let meta = std::fs::metadata(path).ok();
+    let key = meta
+        .as_ref()
+        .and_then(|m| m.modified().ok().map(|mtime| (mtime, m.len())));
+    let cache = ROLLOUT_ID_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some((mtime, len)) = key
+        && let Ok(guard) = cache.lock()
+        && let Some((cached_mtime, cached_len, cached_id)) = guard.get(path)
+        && *cached_mtime == mtime
+        && *cached_len == len
+    {
+        return cached_id.clone();
+    }
+    let parsed = parse_rollout_session_id(path);
+    if let Some((mtime, len)) = key
+        && let Ok(mut guard) = cache.lock()
+    {
+        guard.insert(path.to_path_buf(), (mtime, len, parsed.clone()));
+    }
+    parsed
+}
+
+fn parse_rollout_session_id(path: &Path) -> Option<String> {
     let line = std::fs::File::open(path)
         .ok()
         .and_then(|file| BufReader::new(file).lines().next())

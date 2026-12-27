@@ -699,31 +699,25 @@ fn stored_keeps_removed_sessions_for_id_lookups() {
 #[test]
 fn a_dead_instance_busy_snapshot_does_not_block_revival() {
     let mut store = Store::default();
+    let me = std::process::id();
     store
         .update(
             "opencode",
-            serde_json::json!({"id":"dead", "pid": 1, "cwd":"/work", "status":{"s":"busy"}}),
+            serde_json::json!({"id":"dead", "pid": u32::MAX, "cwd":"/work", "status":{"s":"busy"}}),
         )
         .unwrap();
-    store
-        .snapshots
-        .get_mut("opencode")
-        .unwrap()
-        .get_mut("dead")
-        .unwrap()
-        .last_report_ms = 1;
     store.mark_removed("opencode", "s");
     store
         .update(
             "opencode",
-            serde_json::json!({"id":"live", "pid": 2, "cwd":"/work", "status":{"s":"idle"}}),
+            serde_json::json!({"id":"live", "pid": me, "cwd":"/work", "status":{"s":"idle"}}),
         )
         .unwrap();
     assert!(store.listed().is_empty());
     store
         .update(
             "opencode",
-            serde_json::json!({"id":"live", "pid": 2, "cwd":"/work", "status":{"s":"busy"}}),
+            serde_json::json!({"id":"live", "pid": me, "cwd":"/work", "status":{"s":"busy"}}),
         )
         .unwrap();
     assert_eq!(store.listed().len(), 1);
@@ -1102,7 +1096,81 @@ fn plugin_session(sid: &str) -> ListedSession {
         turns_ended: 0,
         delegator: None,
         hidden: false,
+        connected: false,
     }
+}
+
+#[test]
+fn persistent_plugin_stays_active_without_heartbeats_and_exits_on_eof() {
+    let mut store = Store::default();
+    store
+        .update(
+            "omp",
+            json!({
+                "id": "inst",
+                "pid": std::process::id(),
+                "cwd": "/work",
+                "status": {"s1": "busy"}
+            }),
+        )
+        .unwrap();
+    store.mark_connected("omp", "inst", 1);
+
+    // Simulate an hour of idle silence with zero heartbeats.
+    let future = now_ms() + 3_600_000;
+    let listed = store.listed();
+    assert_eq!(listed.len(), 1);
+    assert!(listed[0].connected);
+    assert!(listed[0].is_active(future));
+
+    // A newer connection taking over before the old one closes is not clobbered.
+    store.mark_connected("omp", "inst", 2);
+    assert!(store.disconnect(1).is_empty());
+    assert!(store.is_connected("omp", "inst"));
+    assert_eq!(store.active().len(), 1);
+
+    // Disconnecting the owning connection immediately marks the snapshot exited.
+    let exited = store.disconnect(2);
+    assert_eq!(exited, vec![("omp".to_string(), "inst".to_string())]);
+    assert!(store.active().is_empty());
+    assert!(store.listed().is_empty());
+    // Kept in stored() and immediately resumable because it exited while busy.
+    assert_eq!(store.stored().len(), 1);
+    assert!(store.stored()[0].exited);
+    assert_eq!(store.resumable(None).len(), 1);
+}
+
+#[test]
+fn non_persistent_plugin_liveness_follows_pid_alive() {
+    let mut store = Store::default();
+    store
+        .update(
+            "pi",
+            json!({
+                "id": "live",
+                "pid": std::process::id(),
+                "cwd": "/work",
+                "status": {"s-live": "idle"}
+            }),
+        )
+        .unwrap();
+    store
+        .update(
+            "pi",
+            json!({
+                "id": "dead",
+                "pid": u32::MAX,
+                "cwd": "/work",
+                "status": {"s-dead": "busy"}
+            }),
+        )
+        .unwrap();
+    let future = now_ms() + 3_600_000;
+    let listed = store.listed();
+    let live = listed.iter().find(|s| s.session_id == "s-live").unwrap();
+    let dead = listed.iter().find(|s| s.session_id == "s-dead").unwrap();
+    assert!(live.is_active(future));
+    assert!(!dead.is_active(now_ms()));
 }
 
 #[test]

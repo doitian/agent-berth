@@ -236,7 +236,7 @@ pub fn persist_change(db: &Database, store: &Store, change: &Change) -> Result<(
     match change {
         Change::Hooks { provider } => {
             let sessions = store.hooks.get(provider).cloned().unwrap_or_default();
-            persist_hooks(db, provider, &sessions)
+            persist_hooks(db, store, provider, &sessions)
         }
         Change::Snapshot { provider, instance } => {
             let Some(snapshot) = store
@@ -246,7 +246,7 @@ pub fn persist_change(db: &Database, store: &Store, change: &Change) -> Result<(
             else {
                 return Ok(());
             };
-            persist_snapshot(db, provider, instance, snapshot)?;
+            persist_snapshot(db, store, provider, instance, snapshot)?;
             if let Some(set) = store.hosted.get(provider) {
                 persist_hosted(db, provider, set)?;
             }
@@ -261,8 +261,40 @@ pub fn persist_change(db: &Database, store: &Store, change: &Change) -> Result<(
     }
 }
 
+pub fn persist_snapshots_batch(
+    db: &Database,
+    store: &Store,
+    keys: &[(String, String)],
+) -> Result<()> {
+    if keys.is_empty() {
+        return Ok(());
+    }
+    let txn = db.begin_write().context("write redb")?;
+    {
+        let mut table = txn.open_table(SNAPSHOTS)?;
+        for (provider, instance) in keys {
+            let Some(snapshot) = store
+                .snapshots
+                .get(provider)
+                .and_then(|bucket| bucket.get(instance))
+            else {
+                continue;
+            };
+            let key = format!("{provider}\0{instance}");
+            let bytes = serde_json::to_vec(snapshot)?;
+            table.insert(key.as_str(), bytes.as_slice())?;
+        }
+        let mut meta = txn.open_table(META)?;
+        meta.insert(LAST_HEARTBEAT, store.last_heartbeat_ms)?;
+        meta.insert(PREV_HEARTBEAT, store.previous_heartbeat_ms.unwrap_or(0))?;
+    }
+    txn.commit()?;
+    Ok(())
+}
+
 fn persist_hooks(
     db: &Database,
+    store: &Store,
     provider: &str,
     sessions: &BTreeMap<String, AgentSession>,
 ) -> Result<()> {
@@ -286,6 +318,9 @@ fn persist_hooks(
             let bytes = serde_json::to_vec(session)?;
             table.insert(key.as_str(), bytes.as_slice())?;
         }
+        let mut meta = txn.open_table(META)?;
+        meta.insert(LAST_HEARTBEAT, store.last_heartbeat_ms)?;
+        meta.insert(PREV_HEARTBEAT, store.previous_heartbeat_ms.unwrap_or(0))?;
     }
     txn.commit()?;
     Ok(())
@@ -326,6 +361,7 @@ pub fn persist_memo(db: &Database, provider: &str, session_id: &str, memo: &str)
 
 fn persist_snapshot(
     db: &Database,
+    store: &Store,
     provider: &str,
     instance: &str,
     snapshot: &PluginSnapshot,
@@ -336,6 +372,9 @@ fn persist_snapshot(
         let key = format!("{provider}\0{instance}");
         let bytes = serde_json::to_vec(snapshot)?;
         table.insert(key.as_str(), bytes.as_slice())?;
+        let mut meta = txn.open_table(META)?;
+        meta.insert(LAST_HEARTBEAT, store.last_heartbeat_ms)?;
+        meta.insert(PREV_HEARTBEAT, store.previous_heartbeat_ms.unwrap_or(0))?;
     }
     txn.commit()?;
     Ok(())

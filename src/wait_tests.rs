@@ -79,6 +79,27 @@ fn stale_plugin_session_is_gone_before_it_is_waiting() {
     let mut plugin = session("waiting", 0);
     plugin.kind = crate::store::SessionKind::Plugin;
     plugin.last_report_ms = 1_000;
+    // With a live PID (or persistent socket), the plugin stays active past PLUGIN_STALE.
+    assert_eq!(
+        check(
+            Some(&plugin),
+            0,
+            1_000 + crate::store::PLUGIN_STALE.as_millis() as u64 + 1
+        ),
+        Some(Outcome::Waiting)
+    );
+
+    // Dead PID or exited persistent connection is immediately Gone.
+    let mut dead_pid = plugin.clone();
+    dead_pid.pid = Some(u32::MAX);
+    assert_eq!(check(Some(&dead_pid), 0, 1_500), Some(Outcome::Gone));
+
+    let mut exited = plugin.clone();
+    exited.exited = true;
+    assert_eq!(check(Some(&exited), 0, 1_500), Some(Outcome::Gone));
+
+    // A pid-less non-persistent plugin falls back to PLUGIN_STALE.
+    plugin.pid = None;
     assert_eq!(check(Some(&plugin), 0, 1_500), Some(Outcome::Waiting));
     assert_eq!(
         check(

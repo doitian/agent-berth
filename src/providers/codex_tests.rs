@@ -245,6 +245,29 @@ fn drops_sessions_moved_to_archived_sessions() {
 }
 
 #[test]
+fn extracts_uuid_from_rollout_filename_without_parsing_contents() {
+    let root = tempdir().unwrap();
+    let uuid = "01a0be39-a601-7e20-bcb1-60122ec3c8c6";
+    let path = root
+        .path()
+        .join(format!("rollout-2026-09-20T17-50-44-{uuid}.jsonl"));
+    // Unparsable content proves the filename UUID short-circuits file I/O.
+    std::fs::write(&path, "not valid json").unwrap();
+    assert_eq!(session_id_from_rollout(&path).as_deref(), Some(uuid));
+
+    let non_uuid = root.path().join("rollout-custom.jsonl");
+    std::fs::write(
+        &non_uuid,
+        "{\"type\":\"session_meta\",\"payload\":{\"session_id\":\"custom-sid\"}}\n",
+    )
+    .unwrap();
+    assert_eq!(
+        session_id_from_rollout(&non_uuid).as_deref(),
+        Some("custom-sid")
+    );
+}
+
+#[test]
 fn drops_desktop_sessions_without_session_files() {
     let root = tempdir().unwrap();
     let ctx = AppContext::for_test(root.path(), &root.path().join("agent-berth"));

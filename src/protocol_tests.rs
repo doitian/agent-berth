@@ -5,10 +5,36 @@ fn request_response_roundtrip() {
     let notify = Request::Notify {
         provider: "claude".into(),
         payload: serde_json::json!({"session_id":"s"}),
+        persistent: false,
     };
     let text = serde_json::to_string(&notify).unwrap();
+    assert!(!text.contains("persistent"));
     let back: Request = serde_json::from_str(&text).unwrap();
-    assert!(matches!(back, Request::Notify { provider, .. } if provider == "claude"));
+    assert!(matches!(
+        back,
+        Request::Notify {
+            provider,
+            persistent: false,
+            ..
+        } if provider == "claude"
+    ));
+
+    let persistent = Request::Notify {
+        provider: "omp".into(),
+        payload: serde_json::json!({"id":"1","status":{}}),
+        persistent: true,
+    };
+    let text = serde_json::to_string(&persistent).unwrap();
+    assert!(text.contains("\"persistent\":true"));
+    let back: Request = serde_json::from_str(&text).unwrap();
+    assert!(matches!(
+        back,
+        Request::Notify {
+            provider,
+            persistent: true,
+            ..
+        } if provider == "omp"
+    ));
 
     let list = Request::List {
         resumable: true,

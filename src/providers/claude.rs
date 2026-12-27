@@ -99,12 +99,39 @@ impl HookEvents for Claude {
 
 impl Discovery for Claude {
     fn discover(&self, ctx: &Context, sessions: &mut BTreeMap<String, AgentSession>) -> bool {
-        let index = desktop_index(ctx);
-        if let Some((rows, observed_ms)) = list_agents() {
-            apply_agents(ctx, sessions, &rows, &index.live, observed_ms);
-        }
-        drop_archived(sessions, &index.archived)
+        let snapshot = fetch_discovery(ctx, false);
+        apply_discovery(ctx, sessions, &snapshot)
     }
+}
+
+pub(crate) struct ClaudeDiscovery {
+    index: DesktopIndex,
+    agents: Option<(Vec<Value>, u64)>,
+}
+
+pub(crate) fn fetch_discovery(ctx: &Context, fresh: bool) -> ClaudeDiscovery {
+    let index = desktop_index(ctx);
+    let agents = if fresh {
+        refresh_agents(ctx)
+    } else {
+        list_agents_cached(ctx)
+    };
+    ClaudeDiscovery { index, agents }
+}
+
+pub(crate) fn apply_discovery(
+    ctx: &Context,
+    sessions: &mut BTreeMap<String, AgentSession>,
+    snapshot: &ClaudeDiscovery,
+) -> bool {
+    let mut changed = false;
+    if let Some((rows, observed_ms)) = &snapshot.agents {
+        let before = sessions.clone();
+        apply_agents(ctx, sessions, rows, &snapshot.index.live, *observed_ms);
+        changed |= *sessions != before;
+    }
+    changed |= drop_archived(sessions, &snapshot.index.archived);
+    changed
 }
 
 impl Focus for Claude {
@@ -317,6 +344,7 @@ pub fn drop_archived(
 struct AgentsCache {
     rows: Option<Vec<Value>>,
     fetched_ms: u64,
+    signature: Option<u64>,
     refreshing: bool,
 }
 
@@ -325,20 +353,113 @@ impl AgentsCache {
         self.rows.clone().map(|rows| (rows, self.fetched_ms))
     }
 
-    fn store(&mut self, fetched: Option<(Vec<Value>, u64)>) {
+    fn store(&mut self, fetched: Option<(Vec<Value>, u64)>, signature: Option<u64>) {
         if let Some((rows, fetched_ms)) = fetched {
             self.rows = Some(rows);
             self.fetched_ms = fetched_ms;
+            self.signature = signature;
         }
     }
 }
 
 static AGENTS_CACHE: OnceLock<Mutex<AgentsCache>> = OnceLock::new();
 
+fn refresh_agents(ctx: &Context) -> Option<(Vec<Value>, u64)> {
+    let sig = Some(claude_fs_signature(ctx));
+    let fetched = fetch_agents();
+    let cache = AGENTS_CACHE.get_or_init(|| Mutex::new(AgentsCache::default()));
+    if let Ok(mut guard) = cache.lock() {
+        guard.store(fetched.clone(), sig);
+    }
+    fetched
+}
+
+fn list_agents_cached(ctx: &Context) -> Option<(Vec<Value>, u64)> {
+    let sig = claude_fs_signature(ctx);
+    let cache = AGENTS_CACHE.get_or_init(|| Mutex::new(AgentsCache::default()));
+    let Ok(mut guard) = cache.lock() else {
+        return fetch_agents();
+    };
+    if guard.rows.is_some() && guard.signature == Some(sig) {
+        return guard.snapshot();
+    }
+    if guard.refreshing {
+        return guard.snapshot();
+    }
+    if guard.rows.is_none() {
+        let fetched = fetch_agents();
+        guard.store(fetched.clone(), Some(sig));
+        return fetched;
+    }
+    guard.refreshing = true;
+    let sig_copy = sig;
+    thread::spawn(move || {
+        let fetched = fetch_agents();
+        if let Some(cache) = AGENTS_CACHE.get()
+            && let Ok(mut guard) = cache.lock()
+        {
+            guard.store(fetched, Some(sig_copy));
+            guard.refreshing = false;
+        }
+    });
+    guard.snapshot()
+}
+
+fn claude_fs_signature(ctx: &Context) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mix = |hash: &mut u64, value: u64| {
+        for byte in value.to_le_bytes() {
+            *hash ^= u64::from(byte);
+            *hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    let sessions_dir = ctx.claude_config_dir.join("sessions");
+    hash_dir_entries(&sessions_dir, false, &mut hash, mix);
+    for dir in desktop_session_dirs(ctx) {
+        hash_dir_entries(&dir, true, &mut hash, mix);
+    }
+    hash
+}
+
+fn hash_dir_entries(
+    root: &Path,
+    recursive: bool,
+    hash: &mut u64,
+    mix: impl Fn(&mut u64, u64) + Copy,
+) {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    let mut items: Vec<_> = entries.flatten().collect();
+    items.sort_by_key(|e| e.file_name());
+    for entry in items {
+        let path = entry.path();
+        if let Ok(meta) = entry.metadata() {
+            if meta.is_dir() {
+                if recursive {
+                    hash_dir_entries(&path, true, hash, mix);
+                }
+                continue;
+            }
+            for byte in entry.file_name().as_encoded_bytes() {
+                *hash ^= u64::from(*byte);
+                *hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            mix(hash, meta.len());
+            if let Ok(mtime) = meta.modified()
+                && let Ok(dur) = mtime.duration_since(UNIX_EPOCH)
+            {
+                mix(hash, dur.as_nanos() as u64);
+            }
+        }
+    }
+}
+
 // Stale-while-revalidate: serve the last `claude agents --json` result and
 // refresh it in a background thread, so callers never pay the subprocess
 // startup cost. The first call fetches synchronously. Rows come with the time
 // they were observed, since a cached row describes a session as it was.
+#[allow(dead_code)]
 pub fn list_agents() -> Option<(Vec<Value>, u64)> {
     let cache = AGENTS_CACHE.get_or_init(|| Mutex::new(AgentsCache::default()));
     let Ok(mut guard) = cache.lock() else {
@@ -349,7 +470,7 @@ pub fn list_agents() -> Option<(Vec<Value>, u64)> {
     }
     if guard.rows.is_none() {
         let fetched = fetch_agents();
-        guard.store(fetched.clone());
+        guard.store(fetched.clone(), None);
         return fetched;
     }
     guard.refreshing = true;
@@ -358,7 +479,7 @@ pub fn list_agents() -> Option<(Vec<Value>, u64)> {
         if let Some(cache) = AGENTS_CACHE.get()
             && let Ok(mut guard) = cache.lock()
         {
-            guard.store(fetched);
+            guard.store(fetched, None);
             guard.refreshing = false;
         }
     });
@@ -413,7 +534,7 @@ fn desktop_index(ctx: &Context) -> DesktopIndex {
     index
 }
 
-fn desktop_session_dirs(ctx: &Context) -> Vec<PathBuf> {
+pub(crate) fn desktop_session_dirs(ctx: &Context) -> Vec<PathBuf> {
     if let Ok(override_dir) = std::env::var("CLAUDE_DESKTOP_SESSIONS")
         && !override_dir.is_empty()
     {
@@ -641,11 +762,13 @@ pub fn apply_agents(
                 continue;
             }
         }
+        let inserted = !sessions.contains_key(&sid);
         let item = sessions.entry(sid.clone()).or_insert_with(|| AgentSession {
             discovered: true,
             created_ms: crate::store::now_ms(),
             ..AgentSession::default()
         });
+        let prev = (!inserted).then(|| item.clone());
         item.observe(status);
         if pid.is_some() {
             item.pid = pid;
@@ -662,7 +785,8 @@ pub fn apply_agents(
         if item.cmdline.is_empty() {
             item.cmdline = Claude.resume_cmd(&sid);
         }
-        if item.discovered || item.last_report_ms == 0 {
+        let mutated = inserted || prev.as_ref().is_some_and(|before| before != item);
+        if (item.discovered && mutated) || item.last_report_ms == 0 {
             item.last_report_ms = now;
         }
     }

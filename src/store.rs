@@ -72,6 +72,9 @@ pub struct PluginSnapshot {
     /// are focused in the app rather than resumed in a terminal.
     #[serde(default)]
     pub desktop: bool,
+    /// True once a persistent plugin connection has closed with EOF.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub exited: bool,
 }
 
 /// Turn edges seen for a plugin session, which reports levels rather than
@@ -129,6 +132,9 @@ pub struct Store {
     /// it is busy; closing the tab or the host hides it for good.
     #[serde(default)]
     pub hosted: BTreeMap<String, BTreeSet<String>>,
+    /// Live persistent plugin connections by provider and instance id -> conn_id.
+    #[serde(skip)]
+    pub(crate) connected: BTreeMap<String, BTreeMap<String, u64>>,
     /// User-set notes per session, shown instead of the detected title.
     #[serde(default)]
     pub memos: BTreeMap<String, BTreeMap<String, String>>,
@@ -151,6 +157,7 @@ impl Default for Store {
             quiet: BTreeMap::new(),
             revived: BTreeMap::new(),
             hosted: BTreeMap::new(),
+            connected: BTreeMap::new(),
             memos: BTreeMap::new(),
             turns: BTreeMap::new(),
             delegators: BTreeMap::new(),
@@ -228,6 +235,10 @@ pub struct ListedSession {
     /// returns these, so id lookups such as `wait` and `reply` still find them.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hidden: bool,
+    /// Whether the server currently holds an open persistent socket for this
+    /// plugin session.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub connected: bool,
 }
 
 impl Store {
@@ -266,6 +277,49 @@ impl Store {
 
     pub fn heartbeat(&mut self) {
         self.last_heartbeat_ms = now_ms();
+    }
+
+    pub fn mark_connected(&mut self, provider: &str, instance: &str, conn_id: u64) {
+        self.connected
+            .entry(provider.to_string())
+            .or_default()
+            .insert(instance.to_string(), conn_id);
+    }
+
+    pub fn is_connected(&self, provider: &str, instance: &str) -> bool {
+        self.connected
+            .get(provider)
+            .is_some_and(|instances| instances.contains_key(instance))
+    }
+
+    /// Marks every plugin snapshot owned by `conn_id` as exited when its
+    /// persistent connection closes. A newer connection that already replaced
+    /// `conn_id` for the same `(provider, instance)` is left untouched.
+    pub fn disconnect(&mut self, conn_id: u64) -> Vec<(String, String)> {
+        let mut closed = Vec::new();
+        for (provider, instances) in &mut self.connected {
+            instances.retain(|instance, owner| {
+                if *owner == conn_id {
+                    closed.push((provider.clone(), instance.clone()));
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        self.connected.retain(|_, instances| !instances.is_empty());
+        let mut exited = Vec::new();
+        for (provider, instance) in closed {
+            if let Some(snapshot) = self
+                .snapshots
+                .get_mut(&provider)
+                .and_then(|bucket| bucket.get_mut(&instance))
+            {
+                snapshot.exited = true;
+                exited.push((provider, instance));
+            }
+        }
+        exited
     }
 
     pub fn update(&mut self, provider: &str, payload: Value) -> Result<Change> {
@@ -414,6 +468,7 @@ impl Store {
             front,
             tabs,
             desktop: payload.get("source").and_then(Value::as_str) == Some("desktop"),
+            exited: false,
         };
         self.snapshots
             .entry(provider.to_string())
@@ -526,6 +581,25 @@ impl Store {
             .unwrap_or_default()
     }
 
+    fn snapshot_live(
+        &self,
+        provider: &str,
+        instance: &str,
+        snapshot: &PluginSnapshot,
+        now: u64,
+    ) -> bool {
+        if snapshot.exited {
+            return false;
+        }
+        if self.is_connected(provider, instance) {
+            return true;
+        }
+        match snapshot.pid {
+            Some(pid) => pid_alive(pid),
+            None => now.saturating_sub(snapshot.last_report_ms) <= PLUGIN_STALE.as_millis() as u64,
+        }
+    }
+
     /// Only live instances count; a crashed process's last snapshot can say
     /// busy for days.
     fn snapshot_status(&self, provider: &str, session_id: &str) -> AgentStatus {
@@ -534,10 +608,9 @@ impl Store {
             .snapshots
             .get(provider)
             .into_iter()
-            .flat_map(|instances| instances.values())
-            .filter(|snapshot| {
-                now.saturating_sub(snapshot.last_report_ms) <= PLUGIN_STALE.as_millis() as u64
-            });
+            .flat_map(|instances| instances.iter())
+            .filter(|(instance, snapshot)| self.snapshot_live(provider, instance, snapshot, now))
+            .map(|(_, snapshot)| snapshot);
         let mut status = AgentStatus::Idle;
         for snapshot in live {
             if snapshot.blocking.iter().any(|id| id == session_id) {
@@ -630,7 +703,7 @@ impl Store {
 
     fn listed_sessions(&self, include_closed: bool) -> Vec<ListedSession> {
         let mut out = Vec::new();
-        let hosts = reporting_hosts(&self.snapshots);
+        let hosts = reporting_hosts(self);
         for (provider, sessions) in &self.hooks {
             for (sid, session) in sessions {
                 let mut cmdline = session.cmdline.clone();
@@ -660,13 +733,15 @@ impl Store {
                     turns_ended: session.turns_ended,
                     delegator: session.delegator.clone(),
                     hidden: false,
+                    connected: false,
                 });
             }
         }
         for (provider, instances) in &self.snapshots {
             let turns = self.turns.get(provider);
             let delegators = self.delegators.get(provider);
-            for snapshot in instances.values() {
+            for (instance, snapshot) in instances {
+                let connected = self.is_connected(provider, instance);
                 let blocking: std::collections::BTreeSet<_> =
                     snapshot.blocking.iter().cloned().collect();
                 for (sid, kind) in &snapshot.status {
@@ -701,7 +776,7 @@ impl Store {
                         last_report_ms: snapshot.last_report_ms,
                         kind: SessionKind::Plugin,
                         parent_id: None,
-                        exited: false,
+                        exited: snapshot.exited,
                         title: snapshot.titles.get(sid).cloned(),
                         transcript_path: None,
                         pane_pid: None,
@@ -712,6 +787,7 @@ impl Store {
                         turns_ended: counts.ended,
                         delegator: delegators.and_then(|bucket| bucket.get(sid)).cloned(),
                         hidden: false,
+                        connected,
                     });
                 }
             }
@@ -732,7 +808,10 @@ impl Store {
                 session.tabbed = session.pane_pid.is_some() || self.tabs_host(&session, &hosts);
             }
             match best.get(&key) {
-                Some(existing) if existing.last_report_ms >= session.last_report_ms => {}
+                Some(existing)
+                    if (!existing.exited && session.exited)
+                        || (existing.exited == session.exited
+                            && existing.last_report_ms >= session.last_report_ms) => {}
                 _ => {
                     best.insert(key, session);
                 }
@@ -820,10 +899,13 @@ impl Store {
         }
         self.hooks.retain(|_, bucket| !bucket.is_empty());
 
-        for bucket in self.snapshots.values_mut() {
+        for (provider, bucket) in &mut self.snapshots {
             let before = bucket.len();
-            bucket.retain(|_, snapshot| {
-                snapshot.pid.is_some_and(pid_alive) || snapshot.last_report_ms >= cutoff
+            let connected = self.connected.get(provider);
+            bucket.retain(|instance, snapshot| {
+                connected.is_some_and(|live| live.contains_key(instance))
+                    || (!snapshot.exited && snapshot.pid.is_some_and(pid_alive))
+                    || snapshot.last_report_ms >= cutoff
             });
             changed |= bucket.len() != before;
         }
@@ -926,18 +1008,22 @@ pub fn read_quiet(ctx: &crate::paths::Context) -> BTreeMap<String, BTreeSet<Stri
     quiet
 }
 
-fn reporting_hosts(
-    snapshots: &BTreeMap<String, BTreeMap<String, PluginSnapshot>>,
-) -> Vec<SessionHost> {
-    snapshots
+fn reporting_hosts(store: &Store) -> Vec<SessionHost> {
+    store
+        .snapshots
         .iter()
         .flat_map(|(provider, instances)| {
-            instances.values().map(move |snapshot| (provider, snapshot))
+            instances
+                .iter()
+                .map(move |(instance, snapshot)| (provider, instance, snapshot))
         })
-        .filter_map(|(provider, snapshot)| {
+        .filter_map(|(provider, instance, snapshot)| {
+            if snapshot.exited {
+                return None;
+            }
             let tabs = snapshot.tabs.as_ref()?;
             let pid = snapshot.pid?;
-            if !pid_alive(pid) {
+            if !store.is_connected(provider, instance) && !pid_alive(pid) {
                 return None;
             }
             Some(SessionHost {
@@ -1023,7 +1109,16 @@ impl ListedSession {
         }
         match self.kind {
             SessionKind::Plugin => {
-                now_ms.saturating_sub(self.last_report_ms) <= PLUGIN_STALE.as_millis() as u64
+                if self.connected {
+                    return true;
+                }
+                match self.pid {
+                    Some(pid) => pid_alive(pid),
+                    None => {
+                        now_ms.saturating_sub(self.last_report_ms)
+                            <= PLUGIN_STALE.as_millis() as u64
+                    }
+                }
             }
             SessionKind::Hook => {
                 if self.source == Source::Desktop {

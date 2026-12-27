@@ -1,8 +1,8 @@
-use std::io::{BufRead, BufReader, IsTerminal, Write};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::io::{BufRead, BufReader, ErrorKind, IsTerminal, Write};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use interprocess::local_socket::Stream;
@@ -13,7 +13,8 @@ use crate::db;
 use crate::ipc;
 use crate::paths::Context as AppContext;
 use crate::protocol::{Request, Response};
-use crate::store::Store;
+use crate::store::{Change, Store};
+use crate::watcher::{self, WatchFallback};
 
 static SERVER_LOG: OnceLock<Mutex<std::fs::File>> = OnceLock::new();
 
@@ -74,84 +75,201 @@ fn serve(ctx: &AppContext) -> Result<()> {
     let listener = ipc::bind(ctx)?;
     let state = Arc::new(Mutex::new(store));
     let shutdown = Arc::new(AtomicBool::new(false));
+    let last_prune = Arc::new(Mutex::new(Instant::now()));
     install_shutdown(ctx, shutdown.clone())?;
 
-    let hb_state = state.clone();
-    let hb_db = db.clone();
-    let hb_ctx = ctx.clone();
-    let hb_stop = shutdown.clone();
-    thread::spawn(move || {
-        while !hb_stop.load(Ordering::Relaxed) {
-            thread::sleep(Duration::from_secs(5));
-            if hb_stop.load(Ordering::Relaxed) {
-                break;
-            }
-            if let Ok(mut store) = hb_state.lock() {
-                persist_discover(&hb_db, &mut store, &hb_ctx);
-                store.heartbeat();
-                if store.prune(crate::store::now_ms(), crate::store::SESSION_RETENTION) {
-                    let _ = db::persist_all(&hb_db, &store);
-                } else {
-                    let _ = db::persist_heartbeats(&hb_db, &store);
-                }
-            }
-        }
-    });
+    let (watcher_handle, fallback) = watcher::start(
+        ctx.clone(),
+        state.clone(),
+        db.clone(),
+        shutdown.clone(),
+        last_prune.clone(),
+        log,
+    );
+
+    let next_conn_id = AtomicU64::new(1);
 
     log(format_args!("listening on {}", ctx.endpoint_display()));
     for conn in listener.incoming() {
-        if shutdown.load(Ordering::Relaxed) {
+        if shutdown.load(Ordering::SeqCst) {
             break;
         }
         match conn {
             Ok(stream) => {
+                let conn_id = next_conn_id.fetch_add(1, Ordering::Relaxed);
                 let state = state.clone();
                 let db = db.clone();
                 let ctx = ctx.clone();
+                let fallback = fallback.clone();
+                let shutdown = shutdown.clone();
+                let last_prune = last_prune.clone();
                 thread::spawn(move || {
-                    if let Err(err) = handle(stream, &state, &db, &ctx) {
+                    if let Err(err) = handle(
+                        stream,
+                        conn_id,
+                        &state,
+                        &db,
+                        &ctx,
+                        &fallback,
+                        &shutdown,
+                        &last_prune,
+                    ) {
                         log(format_args!("connection: {err:#}"));
                     }
                 });
             }
-            Err(err) => log(format_args!("accept: {err}")),
+            Err(err) => {
+                if shutdown.load(Ordering::SeqCst) {
+                    break;
+                }
+                log(format_args!("accept: {err}"));
+            }
         }
+    }
+
+    drop(watcher_handle);
+    if let Ok(mut store) = state.lock() {
+        store.heartbeat();
+        let _ = db::persist_heartbeats(&db, &store);
     }
     cleanup(ctx);
     Ok(())
 }
 
-fn handle(stream: Stream, state: &Mutex<Store>, db: &Database, ctx: &AppContext) -> Result<()> {
+#[allow(clippy::too_many_arguments)]
+fn handle(
+    stream: Stream,
+    conn_id: u64,
+    state: &Mutex<Store>,
+    db: &Database,
+    ctx: &AppContext,
+    fallback: &WatchFallback,
+    shutdown: &AtomicBool,
+    last_prune: &Mutex<Instant>,
+) -> Result<()> {
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
-    reader.read_line(&mut line)?;
-    if line.trim().is_empty() {
-        return Ok(());
-    }
-    let request: Request = serde_json::from_str(&line)?;
-    let lists = matches!(
-        request,
-        Request::List { .. } | Request::ListAll | Request::ListStored | Request::Stats
-    );
-    if lists {
-        let quiet = crate::store::read_quiet(ctx);
-        if let Ok(mut store) = state.lock() {
-            store.quiet = quiet;
+    let mut has_persistent = false;
+    let mut result = Ok(());
+
+    loop {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    ErrorKind::BrokenPipe | ErrorKind::ConnectionReset | ErrorKind::UnexpectedEof
+                ) =>
+            {
+                break;
+            }
+            Err(err) => {
+                result = Err(err.into());
+                break;
+            }
+        }
+        if line.trim().is_empty() {
+            break;
+        }
+        let request: Request = match serde_json::from_str(&line) {
+            Ok(request) => request,
+            Err(err) => {
+                result = Err(err.into());
+                break;
+            }
+        };
+        let lists = matches!(
+            request,
+            Request::List { .. } | Request::ListAll | Request::ListStored | Request::Stats
+        );
+        if lists {
+            watcher::refresh_for_query(ctx, fallback, state, db, shutdown, last_prune);
+        }
+        let response = dispatch(
+            request,
+            conn_id,
+            &mut has_persistent,
+            state,
+            db,
+            shutdown,
+            last_prune,
+        );
+        let mut out = serde_json::to_vec(&response)?;
+        out.push(b'\n');
+        let stream = reader.get_mut();
+        if let Err(err) = stream.write_all(&out).and_then(|()| stream.flush()) {
+            if !matches!(
+                err.kind(),
+                ErrorKind::BrokenPipe | ErrorKind::ConnectionReset
+            ) {
+                result = Err(err.into());
+            }
+            break;
         }
     }
-    let response = match request {
+
+    if has_persistent
+        && !shutdown.load(Ordering::Acquire)
+        && let Ok(mut store) = state.lock()
+        && !shutdown.load(Ordering::Acquire)
+    {
+        let exited = store.disconnect(conn_id);
+        if !exited.is_empty() {
+            store.heartbeat();
+            let _ = db::persist_snapshots_batch(db, &store, &exited);
+        }
+    }
+
+    result
+}
+
+fn dispatch(
+    request: Request,
+    conn_id: u64,
+    has_persistent: &mut bool,
+    state: &Mutex<Store>,
+    db: &Database,
+    shutdown: &AtomicBool,
+    last_prune: &Mutex<Instant>,
+) -> Response {
+    match request {
         Request::Ping => Response::ok(),
-        Request::Notify { provider, payload } => match state.lock() {
-            Ok(mut store) => match store.update(&provider, payload) {
-                Ok(change) => {
-                    if let Err(err) = db::persist_change(db, &store, &change) {
-                        Response::error(err.to_string())
-                    } else {
-                        Response::ok()
-                    }
+        Request::Notify {
+            provider,
+            payload,
+            persistent,
+        } => match state.lock() {
+            Ok(mut store) => {
+                if shutdown.load(Ordering::Acquire) {
+                    return Response::error("server shutting down");
                 }
-                Err(err) => Response::error(err.to_string()),
-            },
+                match store.update(&provider, payload) {
+                    Ok(change) => {
+                        if persistent
+                            && let Change::Snapshot {
+                                ref provider,
+                                ref instance,
+                            } = change
+                        {
+                            store.mark_connected(provider, instance, conn_id);
+                            *has_persistent = true;
+                        }
+                        store.heartbeat();
+                        let persist = if watcher::maybe_prune(&mut store, last_prune) {
+                            db::persist_all(db, &store)
+                        } else {
+                            db::persist_change(db, &store, &change)
+                        };
+                        match persist {
+                            Ok(()) => Response::ok(),
+                            Err(err) => Response::error(err.to_string()),
+                        }
+                    }
+                    Err(err) => Response::error(err.to_string()),
+                }
+            }
             Err(_) => Response::error("store lock poisoned"),
         },
         Request::List { resumable, idle_ms } => match state.lock() {
@@ -183,6 +301,9 @@ fn handle(stream: Stream, state: &Mutex<Store>, db: &Database, ctx: &AppContext)
             manual,
         } => match state.lock() {
             Ok(mut store) => {
+                if shutdown.load(Ordering::Acquire) {
+                    return Response::error("server shutting down");
+                }
                 let removed_at = if manual {
                     store.mark_removed(&provider, &session_id)
                 } else {
@@ -201,6 +322,9 @@ fn handle(stream: Stream, state: &Mutex<Store>, db: &Database, ctx: &AppContext)
             memo,
         } => match state.lock() {
             Ok(mut store) => {
+                if shutdown.load(Ordering::Acquire) {
+                    return Response::error("server shutting down");
+                }
                 store.set_memo(&provider, &session_id, &memo);
                 match db::persist_memo(db, &provider, &session_id, &memo) {
                     Ok(()) => Response::ok(),
@@ -209,42 +333,14 @@ fn handle(stream: Stream, state: &Mutex<Store>, db: &Database, ctx: &AppContext)
             }
             Err(_) => Response::error("store lock poisoned"),
         },
-    };
-    let mut stream = reader.into_inner();
-    let mut out = serde_json::to_vec(&response)?;
-    out.push(b'\n');
-    stream.write_all(&out)?;
-    Ok(())
-}
-
-fn persist_discover(db: &Database, store: &mut Store, ctx: &AppContext) {
-    if !store.discover(ctx) {
-        return;
-    }
-    for provider in crate::providers::all() {
-        if provider.discovery().is_none() {
-            continue;
-        }
-        let _ = db::persist_change(
-            db,
-            store,
-            &crate::store::Change::Hooks {
-                provider: provider.name().into(),
-            },
-        );
     }
 }
 
 fn install_shutdown(ctx: &AppContext, shutdown: Arc<AtomicBool>) -> Result<()> {
-    let pid_path = ctx.pid_path();
-    #[cfg(unix)]
-    let sock = ctx.socket_path();
+    let wake_ctx = ctx.clone();
     ctrlc::set_handler(move || {
         shutdown.store(true, Ordering::SeqCst);
-        #[cfg(unix)]
-        let _ = std::fs::remove_file(&sock);
-        let _ = std::fs::remove_file(&pid_path);
-        std::process::exit(0);
+        ipc::wake(&wake_ctx);
     })
     .context("install signal handler")?;
     Ok(())

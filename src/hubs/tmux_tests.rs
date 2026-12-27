@@ -27,6 +27,7 @@ fn listed() -> ListedSession {
         turns_ended: 0,
         delegator: None,
         hidden: false,
+        connected: false,
     }
 }
 

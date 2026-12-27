@@ -35,6 +35,7 @@ mod tmux;
 mod transcript;
 mod tui;
 mod wait;
+mod watcher;
 
 pub use cli::run;
 pub use duration::parse_duration;
