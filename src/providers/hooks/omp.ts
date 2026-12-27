@@ -1,6 +1,112 @@
-import { spawn } from "node:child_process"
+import { createConnection } from "node:net"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 
-const BERTH_BIN = __AGENT_BERTH_BIN__
+function endpoint() {
+  const override = process.env.AGENT_BERTH_SOCK
+  if (process.platform === "win32") {
+    const pipe = override || "agent-berth"
+    return pipe.startsWith("\\\\.\\pipe\\") ? pipe : `\\\\.\\pipe\\${pipe}`
+  }
+  if (override) return override
+  return join(process.env.XDG_RUNTIME_DIR || tmpdir(), "agent-berth.sock")
+}
+
+function createClient() {
+  const latest = new Map()
+  const sent = new Map()
+  let socket
+  let connected = false
+  let closed = false
+  let retryTimer
+  let backoff = 250
+
+  function scheduleReconnect() {
+    if (closed || retryTimer !== undefined || latest.size === 0) return
+    retryTimer = setTimeout(() => {
+      retryTimer = undefined
+      connect()
+    }, backoff)
+    retryTimer.unref?.()
+    backoff = Math.min(backoff * 2, 30000)
+  }
+
+  function flushSocket() {
+    if (!connected || !socket) return
+    for (const [key, line] of latest) {
+      if (sent.get(key) === line) continue
+      try {
+        socket.write(line)
+        sent.set(key, line)
+      } catch {
+        break
+      }
+    }
+  }
+
+  function connect() {
+    if (closed || socket) return
+    if (retryTimer !== undefined) {
+      clearTimeout(retryTimer)
+      retryTimer = undefined
+    }
+    try {
+      const conn = createConnection(endpoint())
+      socket = conn
+      conn.unref?.()
+      conn.resume?.()
+      conn.on("connect", () => {
+        if (socket !== conn) return
+        connected = true
+        backoff = 250
+        flushSocket()
+      })
+      conn.on("error", () => {})
+      conn.on("close", () => {
+        if (socket !== conn) return
+        socket = undefined
+        connected = false
+        sent.clear()
+        scheduleReconnect()
+      })
+    } catch {
+      socket = undefined
+      connected = false
+      scheduleReconnect()
+    }
+  }
+
+  return {
+    send(payload) {
+      if (closed) return
+      const delegator = process.env?.AGENT_BERTH_DELEGATOR
+      const body =
+        delegator && payload.delegator === undefined
+          ? { ...payload, delegator }
+          : payload
+      const key = String(body.id)
+      const line =
+        JSON.stringify({ op: "notify", provider: "omp", payload: body, persistent: true }) + "\n"
+      if (latest.get(key) === line && sent.get(key) === line) return
+      latest.set(key, line)
+      if (connected) flushSocket()
+      else connect()
+    },
+    close() {
+      closed = true
+      if (retryTimer !== undefined) {
+        clearTimeout(retryTimer)
+        retryTimer = undefined
+      }
+      if (socket) {
+        const conn = socket
+        socket = undefined
+        connected = false
+        conn.destroy?.()
+      }
+    },
+  }
+}
 
 export default function (pi) {
   const seen = new Set()
@@ -9,9 +115,8 @@ export default function (pi) {
   const names = new Map()
   const named = new Set()
   const prompts = new Map()
+  const client = createClient()
   let mainCtx
-  let heartbeat
-  let inflight = false
 
   function isMain(ctx) {
     return !ctx?.agent || ctx.agent.kind === "main"
@@ -102,8 +207,6 @@ export default function (pi) {
   }
 
   function flush() {
-    if (inflight) return
-    inflight = true
     if (mainCtx) remember(mainCtx)
     const status = {}
     for (const id of seen) status[id] = running.has(id) ? "busy" : "idle"
@@ -116,34 +219,14 @@ export default function (pi) {
     for (const [id, open] of blockers) {
       if (open.size > 0 && seen.has(id)) blocking.push(id)
     }
-    const body = JSON.stringify({
+    client.send({
       id: String(process.pid),
+      pid: process.pid,
       cwd: mainCtx?.cwd || process.cwd(),
       status,
       titles,
       blocking,
     })
-    try {
-      const child = spawn(BERTH_BIN, ["notify", "--provider", "omp"], {
-        stdio: ["pipe", "ignore", "ignore"],
-        windowsHide: true,
-      })
-      child.on("error", () => {})
-      child.stdin.on("error", () => {})
-      child.stdin.end(body)
-    } catch {}
-    inflight = false
-  }
-
-  function start() {
-    if (heartbeat) return
-    heartbeat = setInterval(flush, 1000)
-    heartbeat.unref?.()
-  }
-
-  function stop() {
-    if (heartbeat) clearInterval(heartbeat)
-    heartbeat = undefined
   }
 
   function enterSession(ctx, shouldPrune) {
@@ -167,7 +250,6 @@ export default function (pi) {
       running.add(id)
     }
     remember(ctx)
-    start()
     flush()
   }
 
@@ -203,7 +285,6 @@ export default function (pi) {
     seen.add(id)
     running.add(id)
     remember(ctx)
-    start()
     flush()
   })
 
@@ -224,7 +305,6 @@ export default function (pi) {
     mainCtx = ctx
     block(ctx, `approval:${event.approvalId}`, event.sessionId)
     remember(ctx)
-    start()
     flush()
   })
 
@@ -239,7 +319,6 @@ export default function (pi) {
     mainCtx = ctx
     block(ctx, `review:${event.reviewId}`, event.sessionId)
     remember(ctx)
-    start()
     flush()
   })
 
@@ -255,7 +334,6 @@ export default function (pi) {
     if (event?.toolName !== "ask" || ctx?.hasUI === false || !event?.toolCallId) return
     block(ctx, `ask:${event.toolCallId}`)
     remember(ctx)
-    start()
     flush()
   })
 
@@ -265,8 +343,15 @@ export default function (pi) {
     if (unblock(`ask:${event.toolCallId}`)) flush()
   })
 
+  pi.on("session_info_changed", async (_event, ctx) => {
+    if (!isMain(ctx)) return
+    mainCtx = ctx
+    remember(ctx)
+    flush()
+  })
+
   pi.on("session_shutdown", async (_event, ctx) => {
     if (!isMain(ctx)) return
-    stop()
+    client.close()
   })
 }

@@ -1,7 +1,8 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
+use std::time::SystemTime;
 
 use anyhow::Result;
 use serde_json::Value;
@@ -72,7 +73,7 @@ impl Provider for Dsh {
 impl Integration for Dsh {
     fn install(&self, ctx: &Context) -> Result<PathBuf> {
         let dest = self.hook_path(ctx);
-        write_text(&dest, &plugin_source(ctx))?;
+        write_text(&dest, plugin_source())?;
         let patch = ctx.dsh_home.join(PATCH);
         let current = std::fs::read_to_string(&patch).unwrap_or_default();
         let next = with_patch_row(&current);
@@ -111,12 +112,16 @@ impl Integration for Dsh {
 
     fn outdated(&self, ctx: &Context) -> bool {
         let patch = std::fs::read_to_string(ctx.dsh_home.join(PATCH)).unwrap_or_default();
-        std::fs::read_to_string(self.hook_path(ctx)).is_ok_and(|text| text != plugin_source(ctx))
+        std::fs::read_to_string(self.hook_path(ctx)).is_ok_and(|text| text != plugin_source())
             || !has_patch_row(&patch)
     }
 
     fn config_exists(&self, ctx: &Context) -> bool {
         ctx.dsh_home.is_dir()
+    }
+
+    fn uses_binary_path(&self) -> bool {
+        false
     }
 }
 
@@ -281,36 +286,52 @@ fn decode_frame(frame: &[u8]) -> Option<(Vec<u8>, usize)> {
     Some((text, frame.len() - decoder.into_inner().len()))
 }
 
-struct ArchiveCache {
-    path: PathBuf,
+struct ArchiveEntry {
+    mtime: SystemTime,
+    len: u64,
     ids: BTreeSet<String>,
 }
 
 /// Archived session ids from the workspace store every profile shares.
-/// A torn write keeps the last set read whole, so a heartbeat does not flash
-/// every archived session back into the list.
+/// Cached by `(mtime, len)` so unchanged files are not re-read on every list
+/// request. A torn write keeps the last set read whole without updating the
+/// cached metadata, so the finished write is read next.
 fn archived_ids(ctx: &Context) -> BTreeSet<String> {
-    static CACHE: Mutex<Option<ArchiveCache>> = Mutex::new(None);
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, ArchiveEntry>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     let path = ctx.dsh_home.join("storages").join("workspace.json");
     let remembered = || {
-        CACHE
+        cache
             .lock()
             .ok()
-            .and_then(|cache| {
-                cache
-                    .as_ref()
-                    .filter(|cache| cache.path == path)
-                    .map(|cache| cache.ids.clone())
-            })
+            .and_then(|map| map.get(&path).map(|entry| entry.ids.clone()))
             .unwrap_or_default()
     };
+    let meta = match std::fs::metadata(&path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            if let Ok(mut map) = cache.lock() {
+                map.remove(&path);
+            }
+            return BTreeSet::new();
+        }
+        Err(_) => return remembered(),
+    };
+    let mtime = meta.modified().ok();
+    let len = meta.len();
+    if let Some(mtime) = mtime
+        && let Ok(map) = cache.lock()
+        && let Some(entry) = map.get(&path)
+        && entry.mtime == mtime
+        && entry.len == len
+    {
+        return entry.ids.clone();
+    }
     let text = match std::fs::read_to_string(&path) {
         Ok(text) => text,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            if let Ok(mut cache) = CACHE.lock()
-                && cache.as_ref().is_some_and(|cache| cache.path == path)
-            {
-                *cache = None;
+            if let Ok(mut map) = cache.lock() {
+                map.remove(&path);
             }
             return BTreeSet::new();
         }
@@ -318,11 +339,17 @@ fn archived_ids(ctx: &Context) -> BTreeSet<String> {
     };
     match parse_archived(&text) {
         Some(ids) => {
-            if let Ok(mut cache) = CACHE.lock() {
-                *cache = Some(ArchiveCache {
-                    path: path.clone(),
-                    ids: ids.clone(),
-                });
+            if let Some(mtime) = mtime
+                && let Ok(mut map) = cache.lock()
+            {
+                map.insert(
+                    path,
+                    ArchiveEntry {
+                        mtime,
+                        len,
+                        ids: ids.clone(),
+                    },
+                );
             }
             ids
         }
@@ -347,11 +374,8 @@ fn parse_archived(text: &str) -> Option<BTreeSet<String>> {
     )
 }
 
-fn plugin_source(ctx: &Context) -> String {
-    include_str!("hooks/dsh.mjs").replace(
-        "__AGENT_BERTH_BIN__",
-        &serde_json::to_string(&ctx.berth_bin.display().to_string()).unwrap(),
-    )
+fn plugin_source() -> &'static str {
+    include_str!("hooks/dsh.mjs")
 }
 
 /// The patch row inserting the plugin, anchored beside the patch file so every

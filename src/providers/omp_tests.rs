@@ -17,8 +17,10 @@ fn install_writes_extension_and_uninstall_removes_it() {
     let dest = Omp.install(&ctx).unwrap();
     assert_eq!(dest, ctx.omp_dir.join("extensions/agent-berth.ts"));
     let source = std::fs::read_to_string(&dest).unwrap();
-    assert!(source.contains("\"notify\", \"--provider\", \"omp\""));
-    assert!(!source.contains("__AGENT_BERTH_BIN__"));
+    assert!(source.contains("node:net"));
+    assert!(source.contains("provider: \"omp\""));
+    assert!((&Omp as &dyn Provider).hooks_installed(&ctx));
+    assert!(!(&Omp as &dyn Provider).hooks_stale(&ctx));
     assert!(!Omp.outdated(&ctx));
 
     std::fs::write(&dest, "export default function () {}\n").unwrap();

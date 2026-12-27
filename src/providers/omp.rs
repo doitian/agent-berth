@@ -43,7 +43,7 @@ impl Provider for Omp {
 impl Integration for Omp {
     fn install(&self, ctx: &Context) -> Result<PathBuf> {
         let dest = self.hook_path(ctx);
-        write_text(&dest, &extension_source(ctx))?;
+        write_text(&dest, extension_source())?;
         Ok(dest)
     }
 
@@ -60,11 +60,15 @@ impl Integration for Omp {
     }
 
     fn outdated(&self, ctx: &Context) -> bool {
-        std::fs::read_to_string(self.hook_path(ctx)).is_ok_and(|text| text != extension_source(ctx))
+        std::fs::read_to_string(self.hook_path(ctx)).is_ok_and(|text| text != extension_source())
     }
 
     fn config_exists(&self, ctx: &Context) -> bool {
         ctx.omp_dir.is_dir()
+    }
+
+    fn uses_binary_path(&self) -> bool {
+        false
     }
 }
 
@@ -139,11 +143,8 @@ impl TranscriptLog for Omp {
     }
 }
 
-fn extension_source(ctx: &Context) -> String {
-    include_str!("hooks/omp.ts").replace(
-        "__AGENT_BERTH_BIN__",
-        &serde_json::to_string(&ctx.berth_bin.display().to_string()).unwrap(),
-    )
+fn extension_source() -> &'static str {
+    include_str!("hooks/omp.ts")
 }
 
 fn normalize_title(title: &str) -> String {

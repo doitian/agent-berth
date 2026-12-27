@@ -691,8 +691,8 @@ fn codex_titles_refresh_from_index_without_hook_events() {
             json!({"id": "s", "thread_name": title, "updated_at": "2026-09-22T00:00:00Z"})
         )
         .unwrap();
-        // Index titles reach the store through the server's heartbeat
-        // discovery (every 5s), not synchronously on list.
+        // Index titles reach the store through the server's OS filesystem
+        // watcher, not a periodic timer or synchronous list read.
         let deadline = Instant::now() + Duration::from_secs(15);
         loop {
             let sessions = sandbox.sessions(false);
@@ -837,13 +837,11 @@ fn setup_installs_all_hooks_in_disposable_client_homes() {
                 .trim_matches('"');
             assert_eq!(Path::new(binary), support::berth_bin());
         } else {
-            let binary = contents
-                .lines()
-                .find_map(|line| line.strip_prefix("const BERTH_BIN = "))
-                .unwrap();
-            let binary: String = serde_json::from_str(binary).unwrap();
-            assert_eq!(Path::new(&binary), support::berth_bin());
-            assert!(contents.contains(&format!("\"{provider}\"")));
+            assert!(contents.contains("node:net"), "{provider}");
+            assert!(
+                contents.contains(&format!("provider: \"{provider}\"")),
+                "{provider}"
+            );
         }
     }
     // The Harness composes its machine-wide patch layer into every profile, so
@@ -3097,4 +3095,179 @@ mod herdr_host {
         );
         assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), inner);
     }
+}
+
+#[test]
+fn persistent_plugin_socket_stays_active_and_detects_eof_immediately() {
+    use interprocess::local_socket::Stream;
+    use interprocess::local_socket::prelude::*;
+    use std::io::{BufRead, BufReader, Write};
+
+    let mut sandbox = Sandbox::new();
+    sandbox.start();
+    #[cfg(windows)]
+    let name = sandbox
+        .endpoint
+        .clone()
+        .to_ns_name::<interprocess::local_socket::GenericNamespaced>()
+        .unwrap();
+    #[cfg(unix)]
+    let name = Path::new(&sandbox.endpoint)
+        .to_fs_name::<interprocess::local_socket::GenericFilePath>()
+        .unwrap();
+    let stream = Stream::connect(name).unwrap();
+    let mut reader = BufReader::new(stream);
+    let mut send = |req: Value| {
+        let mut line = serde_json::to_vec(&req).unwrap();
+        line.push(b'\n');
+        reader.get_mut().write_all(&line).unwrap();
+        reader.get_mut().flush().unwrap();
+        let mut reply = String::new();
+        reader.read_line(&mut reply).unwrap();
+        let resp: Value = serde_json::from_str(&reply).unwrap();
+        assert_eq!(resp["status"], "ok", "{resp}");
+    };
+
+    send(json!({
+        "op": "notify",
+        "provider": "omp",
+        "persistent": true,
+        "payload": {
+            "id": "p-eof",
+            "cwd": sandbox.project(),
+            "status": {"s1": "busy"},
+            "titles": {"s1": "Persistent session"}
+        }
+    }));
+    let sessions = sandbox.sessions(false);
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0]["status"], "running");
+    assert_eq!(sessions[0]["connected"], true);
+
+    // Send a second update over the same persistent socket.
+    send(json!({
+        "op": "notify",
+        "provider": "omp",
+        "persistent": true,
+        "payload": {
+            "id": "p-eof",
+            "cwd": sandbox.project(),
+            "status": {"s1": "idle"},
+            "titles": {"s1": "Persistent session"}
+        }
+    }));
+    let sessions = sandbox.sessions(false);
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0]["status"], "idle");
+
+    // Closing the socket triggers immediate EOF detection on the server.
+    drop(reader);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        if sandbox.sessions(false).is_empty() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "persistent plugin session did not clear on EOF: {:?}",
+            sandbox.sessions(false)
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let stored = sandbox.request(json!({"op": "list_stored"}));
+    assert_eq!(stored["sessions"][0]["exited"], true);
+}
+
+#[test]
+fn codex_archive_watcher_drops_session_on_file_move() {
+    let mut sandbox = Sandbox::new();
+    sandbox.start();
+    let uuid = "01a0be39-a601-7e20-bcb1-60122ec3c8c6";
+    sandbox.hook("codex", uuid, "UserPromptSubmit", Some(std::process::id()));
+    assert_eq!(sandbox.sessions(false).len(), 1);
+
+    let archived = sandbox.root.path().join("codex/archived_sessions");
+    fs::create_dir_all(&archived).unwrap();
+    // Unparsable content proves filename UUID extraction + dynamic dir watching.
+    fs::write(
+        archived.join(format!("rollout-2026-09-20T17-50-44-{uuid}.jsonl")),
+        "not json",
+    )
+    .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if sandbox.sessions(false).is_empty() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "archived codex session was not dropped by watcher: {:?}",
+            sandbox.sessions(false)
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn server_idle_does_not_rewrite_state_db_on_a_timer() {
+    let mut sandbox = Sandbox::new();
+    sandbox.start();
+    let db_path = sandbox.root.path().join("state/agent-berth/state.redb");
+    let before = fs::metadata(&db_path).unwrap();
+    let before_mtime = before.modified().unwrap();
+    let before_len = before.len();
+
+    std::thread::sleep(Duration::from_millis(1200));
+
+    let after = fs::metadata(&db_path).unwrap();
+    assert_eq!(after.modified().unwrap(), before_mtime);
+    assert_eq!(after.len(), before_len);
+}
+
+#[cfg(unix)]
+#[test]
+fn server_clean_sigterm_shutdown_persists_heartbeat_and_removes_socket() {
+    let mut sandbox = Sandbox::new();
+    sandbox.start();
+    sandbox.hook("claude", "sigterm-test", "UserPromptSubmit", None);
+    sandbox.hook("claude", "sigterm-test", "Stop", None);
+
+    let child = sandbox.server.as_mut().unwrap();
+    let pid = child.id() as i32;
+    unsafe {
+        libc::kill(pid, libc::SIGTERM);
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(Instant::now() < deadline, "server did not exit on SIGTERM");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    sandbox.server = None;
+    assert!(status.success(), "server exited abnormally: {status}");
+    assert!(!Path::new(&sandbox.endpoint).exists());
+    assert!(
+        !sandbox
+            .root
+            .path()
+            .join("state/agent-berth/server.pid")
+            .exists()
+    );
+
+    // Restarting loads the clean-shutdown timestamp into previous_heartbeat_ms
+    // so the idle session remains resumable within the idle window.
+    sandbox.start();
+    let output = success(
+        sandbox
+            .berth()
+            .args(["list", "--json", "--resumable", "--idle", "5m"]),
+    );
+    let sessions: Vec<Value> = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(
+        sessions.iter().any(|s| s["session_id"] == "sigterm-test"),
+        "{sessions:?}"
+    );
 }

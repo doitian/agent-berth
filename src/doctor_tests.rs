@@ -103,3 +103,39 @@ fn keeps_unrelated_hooks_out_of_the_outdated_check() {
     assert_eq!(stop[0]["hooks"][0]["command"], "echo mine");
     assert_eq!(stop[1]["hooks"][0]["async"], serde_json::Value::Bool(false));
 }
+
+#[test]
+fn socket_plugins_report_ok_across_binary_moves_and_flag_legacy_spawn_plugins_outdated() {
+    let root = tempdir().unwrap();
+    let bin = root.path().join("agent-berth");
+    std::fs::write(&bin, []).unwrap();
+    let ctx = AppContext::for_test(root.path(), &bin);
+    for name in ["omp", "pi", "dsh"] {
+        let provider = providers::lookup(name).unwrap();
+        let dest = provider.install(&ctx).unwrap();
+        assert_eq!(provider_check(&ctx, provider).level, Level::Ok, "{name}");
+
+        // Moving the binary does not make socket-based plugins stale.
+        let moved_bin = root.path().join("other/agent-berth");
+        let moved_ctx = AppContext::for_test(root.path(), &moved_bin);
+        assert_eq!(
+            provider_check(&moved_ctx, provider).level,
+            Level::Ok,
+            "{name}"
+        );
+
+        // An older spawn-based plugin still counts as installed, but outdated.
+        std::fs::write(
+            &dest,
+            format!("spawn(\"/old/agent-berth\", [\"notify\", \"--provider\", \"{name}\"])"),
+        )
+        .unwrap();
+        let check = provider_check(&ctx, provider);
+        assert_eq!(check.level, Level::Warn, "{name}: {}", check.detail);
+        assert!(
+            check.detail.contains("out of date"),
+            "{name}: {}",
+            check.detail
+        );
+    }
+}
