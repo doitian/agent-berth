@@ -71,6 +71,7 @@ function createClient() {
       const conn = createConnection(endpoint())
       socket = conn
       conn.unref?.()
+      conn.on("data", () => {})
       conn.resume?.()
       conn.on("connect", () => {
         if (socket !== conn) return
@@ -119,9 +120,11 @@ function createClient() {
       }
       if (socket) {
         const conn = socket
+        const wasConnected = connected
         socket = undefined
         connected = false
-        conn.destroy?.()
+        if (wasConnected && typeof conn.end === "function") conn.end()
+        else conn.destroy?.()
       }
     },
   }

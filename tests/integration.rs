@@ -1319,10 +1319,11 @@ fn rm_hides_selected_sessions_until_they_report_again() {
 fn plugin_idle_heartbeat_does_not_restore_a_removed_session() {
     let mut sandbox = Sandbox::new();
     sandbox.start();
+    let me = std::process::id();
     sandbox.notify(
         "dsh",
         json!({
-            "id": "gone", "pid": 1, "cwd": "/work", "status": {"gone": "idle"}
+            "id": "gone", "pid": me, "cwd": "/work", "status": {"gone": "idle"}
         }),
     );
     sandbox.env.insert("FIXTURE_FZF_PICK".into(), "gone".into());
@@ -1332,7 +1333,7 @@ fn plugin_idle_heartbeat_does_not_restore_a_removed_session() {
     sandbox.notify(
         "dsh",
         json!({
-            "id": "gone", "pid": 1, "cwd": "/work", "status": {"gone": "idle"}
+            "id": "gone", "pid": me, "cwd": "/work", "status": {"gone": "idle"}
         }),
     );
     assert!(sandbox.sessions(false).is_empty());
@@ -1340,7 +1341,7 @@ fn plugin_idle_heartbeat_does_not_restore_a_removed_session() {
     sandbox.notify(
         "dsh",
         json!({
-            "id": "gone", "pid": 1, "cwd": "/work", "status": {"gone": "busy"}
+            "id": "gone", "pid": me, "cwd": "/work", "status": {"gone": "busy"}
         }),
     );
     let sessions = sandbox.sessions(false);
@@ -1350,7 +1351,7 @@ fn plugin_idle_heartbeat_does_not_restore_a_removed_session() {
     sandbox.notify(
         "dsh",
         json!({
-            "id": "gone", "pid": 1, "cwd": "/work", "status": {"gone": "idle"}
+            "id": "gone", "pid": me, "cwd": "/work", "status": {"gone": "idle"}
         }),
     );
     assert!(sandbox.sessions(false).is_empty());
@@ -2530,7 +2531,10 @@ fn live_client_emits_hooks_and_reaches_berth() {
     // shadows `opencode` and does not print a version.
     reveal_real_client(&mut sandbox, &provider, &original_path);
     success(sandbox.berth().args(["setup", "--no-service"]));
-    install_recorder(&mut sandbox, &provider);
+    let plugin = matches!(provider.as_str(), "opencode" | "pi");
+    if !plugin {
+        install_recorder(&mut sandbox, &provider);
+    }
     sandbox.start();
 
     let mut command = client_command(&sandbox, &executable);
@@ -2569,22 +2573,32 @@ fn live_client_emits_hooks_and_reaches_berth() {
     );
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
-        let observed = fs::read_dir(sandbox.root.path().join("tmux-log"))
-            .unwrap()
-            .filter_map(Result::ok)
-            .filter(|entry| {
-                entry
-                    .path()
-                    .extension()
-                    .is_some_and(|ext| ext == "sessions")
-            })
-            .filter_map(|entry| fs::read(entry.path()).ok())
-            .filter_map(|bytes| serde_json::from_slice::<Vec<Value>>(&bytes).ok())
-            .any(|sessions| {
-                sessions
-                    .iter()
-                    .any(|session| session["provider"] == provider)
-            });
+        let observed = if plugin {
+            sandbox.request(json!({"op": "list_stored"}))["sessions"]
+                .as_array()
+                .is_some_and(|sessions| {
+                    sessions
+                        .iter()
+                        .any(|session| session["provider"] == provider)
+                })
+        } else {
+            fs::read_dir(sandbox.root.path().join("tmux-log"))
+                .unwrap()
+                .filter_map(Result::ok)
+                .filter(|entry| {
+                    entry
+                        .path()
+                        .extension()
+                        .is_some_and(|ext| ext == "sessions")
+                })
+                .filter_map(|entry| fs::read(entry.path()).ok())
+                .filter_map(|bytes| serde_json::from_slice::<Vec<Value>>(&bytes).ok())
+                .any(|sessions| {
+                    sessions
+                        .iter()
+                        .any(|session| session["provider"] == provider)
+                })
+        };
         if observed {
             break;
         }
@@ -2704,8 +2718,10 @@ fn mock_llm_client_completes_and_reports_terminal_state() {
     let mut sandbox = Sandbox::new();
     reveal_real_client(&mut sandbox, &provider, &original_path);
     success(sandbox.berth().args(["setup", "--no-service"]));
-    install_recorder(&mut sandbox, &provider);
     let plugin = matches!(provider.as_str(), "opencode" | "pi");
+    if !plugin {
+        install_recorder(&mut sandbox, &provider);
+    }
     // Keep the conversation open briefly so async hooks and plugin heartbeats
     // flush before the client exits.
     let mock = MockLlm::start_with_delay(if plugin {
@@ -2759,22 +2775,32 @@ fn mock_llm_client_completes_and_reports_terminal_state() {
 
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
-        let observed = fs::read_dir(sandbox.root.path().join("tmux-log"))
-            .unwrap()
-            .filter_map(Result::ok)
-            .filter(|entry| {
-                entry
-                    .path()
-                    .extension()
-                    .is_some_and(|ext| ext == "sessions")
-            })
-            .filter_map(|entry| fs::read(entry.path()).ok())
-            .filter_map(|bytes| serde_json::from_slice::<Vec<Value>>(&bytes).ok())
-            .any(|sessions| {
-                sessions
-                    .iter()
-                    .any(|session| session["provider"] == provider)
-            });
+        let observed = if plugin {
+            sandbox.request(json!({"op": "list_stored"}))["sessions"]
+                .as_array()
+                .is_some_and(|sessions| {
+                    sessions
+                        .iter()
+                        .any(|session| session["provider"] == provider)
+                })
+        } else {
+            fs::read_dir(sandbox.root.path().join("tmux-log"))
+                .unwrap()
+                .filter_map(Result::ok)
+                .filter(|entry| {
+                    entry
+                        .path()
+                        .extension()
+                        .is_some_and(|ext| ext == "sessions")
+                })
+                .filter_map(|entry| fs::read(entry.path()).ok())
+                .filter_map(|bytes| serde_json::from_slice::<Vec<Value>>(&bytes).ok())
+                .any(|sessions| {
+                    sessions
+                        .iter()
+                        .any(|session| session["provider"] == provider)
+                })
+        };
         if observed {
             break;
         }
@@ -2796,6 +2822,14 @@ fn mock_llm_client_completes_and_reports_terminal_state() {
                 .iter()
                 .filter(|session| session["provider"] == provider)
                 .all(|session| session["status"] == "idle")
+                && sandbox.request(json!({"op": "list_stored"}))["sessions"]
+                    .as_array()
+                    .is_some_and(|sessions| {
+                        sessions
+                            .iter()
+                            .filter(|session| session["provider"] == provider)
+                            .all(|session| session["status"] == "idle")
+                    })
         } else {
             // claude does not emit SessionEnd in print mode; its terminal hook
             // is Stop. codex and grok emit SessionEnd on exit.

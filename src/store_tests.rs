@@ -623,7 +623,8 @@ fn removed_sessions_stay_hidden_unless_running_or_waiting() {
 #[test]
 fn plugin_heartbeat_does_not_restore_a_removed_session() {
     let mut store = Store::default();
-    let idle = serde_json::json!({"id":"s", "pid": 1, "cwd":"/work", "status":{"s":"idle"}});
+    let me = std::process::id();
+    let idle = serde_json::json!({"id":"s", "pid": me, "cwd":"/work", "status":{"s":"idle"}});
     store.update("dsh", idle.clone()).unwrap();
     store.mark_removed("dsh", "s");
     assert!(store.listed().is_empty());
@@ -635,7 +636,7 @@ fn plugin_heartbeat_does_not_restore_a_removed_session() {
     store
         .update(
             "dsh",
-            serde_json::json!({"id":"s", "pid": 1, "cwd":"/work", "status":{"s":"busy"}}),
+            serde_json::json!({"id":"s", "pid": me, "cwd":"/work", "status":{"s":"busy"}}),
         )
         .unwrap();
     assert_eq!(store.listed().len(), 1);
@@ -645,7 +646,7 @@ fn plugin_heartbeat_does_not_restore_a_removed_session() {
     store
         .update(
             "dsh",
-            serde_json::json!({"id":"s", "pid": 1, "cwd":"/work", "status":{"s":"idle"}, "blocking":["s"]}),
+            serde_json::json!({"id":"s", "pid": me, "cwd":"/work", "status":{"s":"idle"}, "blocking":["s"]}),
         )
         .unwrap();
     assert_eq!(store.listed()[0].status, AgentStatus::Waiting);
@@ -653,7 +654,7 @@ fn plugin_heartbeat_does_not_restore_a_removed_session() {
     store
         .update(
             "dsh",
-            serde_json::json!({"id":"s", "pid": 1, "cwd":"/work", "status":{"s":"idle"}}),
+            serde_json::json!({"id":"s", "pid": me, "cwd":"/work", "status":{"s":"idle"}}),
         )
         .unwrap();
     assert!(store.listed().is_empty());
@@ -726,7 +727,8 @@ fn a_dead_instance_busy_snapshot_does_not_block_revival() {
 #[test]
 fn a_removed_session_busy_at_server_start_is_listed() {
     let mut store = Store::default();
-    let busy = serde_json::json!({"id":"s", "pid": 1, "cwd":"/work", "status":{"s":"busy"}});
+    let me = std::process::id();
+    let busy = serde_json::json!({"id":"s", "pid": me, "cwd":"/work", "status":{"s":"busy"}});
     store.update("dsh", busy.clone()).unwrap();
     store.mark_removed("dsh", "s");
     store.revived.clear();
@@ -738,7 +740,8 @@ fn a_removed_session_busy_at_server_start_is_listed() {
 #[test]
 fn resume_hide_clears_when_the_session_reports_idle() {
     let mut store = Store::default();
-    let idle = serde_json::json!({"id":"s", "pid": 1, "cwd":"/work", "status":{"s":"idle"}});
+    let me = std::process::id();
+    let idle = serde_json::json!({"id":"s", "pid": me, "cwd":"/work", "status":{"s":"idle"}});
     store.update("opencode", idle.clone()).unwrap();
     store.mark_resumed("opencode", "s");
     assert!(store.listed().is_empty());
@@ -752,10 +755,11 @@ fn resume_hide_clears_when_the_session_reports_idle() {
 #[test]
 fn quiet_sessions_stay_hidden_unless_running_or_waiting() {
     let mut store = Store::default();
+    let me = std::process::id();
     store
         .update(
             "dsh",
-            serde_json::json!({"id":"s", "pid": 1, "cwd":"/work", "status":{"s":"idle"}}),
+            serde_json::json!({"id":"s", "pid": me, "cwd":"/work", "status":{"s":"idle"}}),
         )
         .unwrap();
     store
@@ -768,7 +772,7 @@ fn quiet_sessions_stay_hidden_unless_running_or_waiting() {
     store
         .update(
             "dsh",
-            serde_json::json!({"id":"s", "pid": 1, "cwd":"/work", "status":{"s":"busy"}}),
+            serde_json::json!({"id":"s", "pid": me, "cwd":"/work", "status":{"s":"busy"}}),
         )
         .unwrap();
     assert_eq!(store.listed().len(), 1);
@@ -776,7 +780,7 @@ fn quiet_sessions_stay_hidden_unless_running_or_waiting() {
     store
         .update(
             "dsh",
-            serde_json::json!({"id":"s", "pid": 1, "cwd":"/work", "status":{"s":"idle"}}),
+            serde_json::json!({"id":"s", "pid": me, "cwd":"/work", "status":{"s":"idle"}}),
         )
         .unwrap();
     assert!(store.listed().is_empty());
