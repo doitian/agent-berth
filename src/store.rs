@@ -308,6 +308,7 @@ impl Store {
             });
         }
         self.connected.retain(|_, instances| !instances.is_empty());
+        let now = now_ms();
         let mut exited = Vec::new();
         for (provider, instance) in closed {
             if let Some(snapshot) = self
@@ -316,6 +317,7 @@ impl Store {
                 .and_then(|bucket| bucket.get_mut(&instance))
             {
                 snapshot.exited = true;
+                snapshot.last_report_ms = now;
                 exited.push((provider, instance));
             }
         }

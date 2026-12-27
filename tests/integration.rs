@@ -3252,11 +3252,156 @@ fn server_idle_does_not_rewrite_state_db_on_a_timer() {
     let before_mtime = before.modified().unwrap();
     let before_len = before.len();
 
-    std::thread::sleep(Duration::from_millis(1200));
+    // Sleep strictly longer than the removed 5-second heartbeat interval so
+    // any periodic timer regression writes state.redb and fails this test.
+    std::thread::sleep(Duration::from_millis(6200));
 
     let after = fs::metadata(&db_path).unwrap();
     assert_eq!(after.modified().unwrap(), before_mtime);
     assert_eq!(after.len(), before_len);
+}
+
+#[test]
+fn claude_jobs_state_watcher_drops_completed_background_agent() {
+    let mut sandbox = Sandbox::new();
+    let agents_file = sandbox.root.path().join("claude-agents.json");
+    let job_dir = sandbox.root.path().join("claude/jobs/job-1");
+    fs::create_dir_all(&job_dir).unwrap();
+    fs::write(job_dir.join("state.json"), r#"{"state":"working"}"#).unwrap();
+    fs::write(
+        &agents_file,
+        json!([{"sessionId": "bg-job-1", "kind": "background", "status": "busy", "cwd": sandbox.project()}])
+            .to_string(),
+    )
+    .unwrap();
+    sandbox.env.insert(
+        "FIXTURE_CLAUDE_AGENTS_FILE".into(),
+        agents_file.clone().into(),
+    );
+
+    sandbox.start();
+    let sessions = sandbox.sessions(false);
+    assert_eq!(sessions.len(), 1, "{sessions:?}");
+    assert_eq!(sessions[0]["session_id"], "bg-job-1");
+    assert_eq!(sessions[0]["status"], "running");
+
+    fs::write(&agents_file, "[]").unwrap();
+    fs::write(job_dir.join("state.json"), r#"{"state":"done"}"#).unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if sandbox.sessions(false).is_empty() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "completed claude background job was not dropped: {:?}",
+            sandbox.sessions(false)
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn claude_watcher_captures_changes_during_startup_and_retries_failed_fetch() {
+    let mut sandbox = Sandbox::new();
+    let agents_file = sandbox.root.path().join("claude-agents.json");
+    let started_file = sandbox.root.path().join("claude-started");
+    let delay_file = sandbox.root.path().join("claude-delay");
+    let fail_file = sandbox.root.path().join("claude-fail-once");
+    let job_dir = sandbox.root.path().join("claude/jobs/race-job");
+    fs::create_dir_all(&job_dir).unwrap();
+    fs::write(job_dir.join("state.json"), r#"{"state":"working"}"#).unwrap();
+    fs::write(
+        &agents_file,
+        json!([{"sessionId": "race-1", "kind": "background", "status": "busy", "cwd": sandbox.project()}])
+            .to_string(),
+    )
+    .unwrap();
+    fs::write(&delay_file, "600").unwrap();
+    sandbox.env.insert(
+        "FIXTURE_CLAUDE_AGENTS_FILE".into(),
+        agents_file.clone().into(),
+    );
+    sandbox.env.insert(
+        "FIXTURE_CLAUDE_STARTED_FILE".into(),
+        started_file.clone().into(),
+    );
+    sandbox.env.insert(
+        "FIXTURE_CLAUDE_DELAY_ONCE_FILE".into(),
+        delay_file.clone().into(),
+    );
+    sandbox.env.insert(
+        "FIXTURE_CLAUDE_FAIL_ONCE_FILE".into(),
+        fail_file.clone().into(),
+    );
+
+    // Mutate the job state *while* the server's initial discovery subprocess is
+    // still running, and also fail the very next fetch once to exercise retry.
+    let agents_bg = agents_file.clone();
+    let job_bg = job_dir.join("state.json");
+    let started_bg = started_file.clone();
+    let fail_bg = fail_file.clone();
+    let mutator = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !started_bg.exists() {
+            assert!(Instant::now() < deadline, "stub claude never started");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        fs::write(&fail_bg, "1").unwrap();
+        fs::write(&agents_bg, "[]").unwrap();
+        fs::write(&job_bg, r#"{"state":"done"}"#).unwrap();
+    });
+
+    sandbox.start();
+    mutator.join().unwrap();
+
+    // The watcher attached before startup discovery queued the state.json
+    // change; its first fetch fails via fail_file, then retries and drops race-1.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if sandbox.sessions(false).is_empty() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "startup-window / retry claude update was lost: {:?}",
+            sandbox.sessions(false)
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn codex_desktop_hook_without_rollout_is_reconciled_automatically() {
+    let mut sandbox = Sandbox::new();
+    sandbox.start();
+    sandbox.notify(
+        "codex",
+        json!({
+            "session_id": "ghost-desktop",
+            "hook_event_name": "UserPromptSubmit",
+            "originator": "Codex Desktop",
+            "cwd": sandbox.project(),
+        }),
+    );
+    assert_eq!(sandbox.sessions(false).len(), 1);
+
+    // Without any filesystem event, debounced hook reconciliation drops the
+    // desktop session that has no rollout file.
+    let deadline = Instant::now() + Duration::from_secs(6);
+    loop {
+        if sandbox.sessions(false).is_empty() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "codex desktop session without rollout stayed listed: {:?}",
+            sandbox.sessions(false)
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 #[cfg(unix)]
@@ -3302,6 +3447,56 @@ fn server_clean_sigterm_shutdown_persists_heartbeat_and_removes_socket() {
     let sessions: Vec<Value> = serde_json::from_slice(&output.stdout).unwrap();
     assert!(
         sessions.iter().any(|s| s["session_id"] == "sigterm-test"),
+        "{sessions:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn server_sigterm_exits_cleanly_even_after_socket_is_unlinked() {
+    let mut sandbox = Sandbox::new();
+    sandbox.start();
+    sandbox.hook("claude", "unlinked-sock", "UserPromptSubmit", None);
+    sandbox.hook("claude", "unlinked-sock", "Stop", None);
+
+    fs::remove_file(&sandbox.endpoint).unwrap();
+
+    let child = sandbox.server.as_mut().unwrap();
+    let pid = child.id() as i32;
+    unsafe {
+        libc::kill(pid, libc::SIGTERM);
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "server hung on SIGTERM after socket was unlinked"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    sandbox.server = None;
+    assert!(status.success(), "server exited abnormally: {status}");
+    assert!(
+        !sandbox
+            .root
+            .path()
+            .join("state/agent-berth/server.pid")
+            .exists()
+    );
+
+    // Database lock is released and shutdown heartbeat persisted cleanly.
+    sandbox.start();
+    let output = success(
+        sandbox
+            .berth()
+            .args(["list", "--json", "--resumable", "--idle", "5m"]),
+    );
+    let sessions: Vec<Value> = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(
+        sessions.iter().any(|s| s["session_id"] == "unlinked-sock"),
         "{sessions:?}"
     );
 }

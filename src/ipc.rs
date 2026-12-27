@@ -63,8 +63,8 @@ pub fn notify(ctx: &AppContext, provider: String, payload: serde_json::Value) ->
     }
 }
 
-pub fn wake(ctx: &AppContext) {
-    let _ = connect(ctx, Duration::from_millis(250));
+pub fn wake(ctx: &AppContext) -> bool {
+    connect(ctx, Duration::from_millis(250)).is_ok()
 }
 
 pub fn list(

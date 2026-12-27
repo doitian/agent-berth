@@ -14,7 +14,7 @@ use crate::ipc;
 use crate::paths::Context as AppContext;
 use crate::protocol::{Request, Response};
 use crate::store::{Change, Store};
-use crate::watcher::{self, WatchFallback};
+use crate::watcher::{self, WatchFallback, WatcherNotifier};
 
 static SERVER_LOG: OnceLock<Mutex<std::fs::File>> = OnceLock::new();
 
@@ -61,12 +61,19 @@ fn serve(ctx: &AppContext) -> Result<()> {
         anyhow::bail!("agent-berth server is already running");
     }
 
+    // Attach OS watches before the initial discovery so changes that happen
+    // during startup (including `claude agents --json`) are queued rather than lost.
+    let (prepared_watcher, fallback) = watcher::prepare(ctx.clone(), log);
+
     let db = Arc::new(db::open(ctx)?);
     let mut store = db::load(&db)?;
     store.on_server_start();
     // Discover before pruning so a memo written while the server was down is
     // not dropped for a session only discovery knows about.
     store.discover(ctx);
+    if crate::providers::claude::last_fetch_failed() {
+        fallback.claude_retry.store(true, Ordering::Relaxed);
+    }
     store.prune(crate::store::now_ms(), crate::store::SESSION_RETENTION);
     db::persist_all(&db, &store)?;
     std::fs::write(ctx.pid_path(), std::process::id().to_string())
@@ -76,16 +83,17 @@ fn serve(ctx: &AppContext) -> Result<()> {
     let state = Arc::new(Mutex::new(store));
     let shutdown = Arc::new(AtomicBool::new(false));
     let last_prune = Arc::new(Mutex::new(Instant::now()));
-    install_shutdown(ctx, shutdown.clone())?;
+    install_shutdown(ctx, state.clone(), db.clone(), shutdown.clone())?;
 
-    let (watcher_handle, fallback) = watcher::start(
-        ctx.clone(),
-        state.clone(),
-        db.clone(),
-        shutdown.clone(),
-        last_prune.clone(),
-        log,
-    );
+    let watcher_handle = prepared_watcher.map(|prepared| {
+        prepared.spawn(
+            state.clone(),
+            db.clone(),
+            shutdown.clone(),
+            last_prune.clone(),
+        )
+    });
+    let notifier = watcher_handle.as_ref().map(|handle| handle.notifier());
 
     let next_conn_id = AtomicU64::new(1);
 
@@ -103,6 +111,7 @@ fn serve(ctx: &AppContext) -> Result<()> {
                 let fallback = fallback.clone();
                 let shutdown = shutdown.clone();
                 let last_prune = last_prune.clone();
+                let notifier = notifier.clone();
                 thread::spawn(move || {
                     if let Err(err) = handle(
                         stream,
@@ -111,6 +120,7 @@ fn serve(ctx: &AppContext) -> Result<()> {
                         &db,
                         &ctx,
                         &fallback,
+                        notifier.as_ref(),
                         &shutdown,
                         &last_prune,
                     ) {
@@ -144,6 +154,7 @@ fn handle(
     db: &Database,
     ctx: &AppContext,
     fallback: &WatchFallback,
+    notifier: Option<&WatcherNotifier>,
     shutdown: &AtomicBool,
     last_prune: &Mutex<Instant>,
 ) -> Result<()> {
@@ -193,6 +204,7 @@ fn handle(
             &mut has_persistent,
             state,
             db,
+            notifier,
             shutdown,
             last_prune,
         );
@@ -225,12 +237,14 @@ fn handle(
     result
 }
 
+#[allow(clippy::too_many_arguments)]
 fn dispatch(
     request: Request,
     conn_id: u64,
     has_persistent: &mut bool,
     state: &Mutex<Store>,
     db: &Database,
+    notifier: Option<&WatcherNotifier>,
     shutdown: &AtomicBool,
     last_prune: &Mutex<Instant>,
 ) -> Response {
@@ -255,6 +269,11 @@ fn dispatch(
                         {
                             store.mark_connected(provider, instance, conn_id);
                             *has_persistent = true;
+                        }
+                        if matches!(change, Change::Hooks { .. })
+                            && let Some(notifier) = notifier
+                        {
+                            notifier.schedule_reconcile(&provider);
                         }
                         store.heartbeat();
                         let persist = if watcher::maybe_prune(&mut store, last_prune) {
@@ -336,11 +355,29 @@ fn dispatch(
     }
 }
 
-fn install_shutdown(ctx: &AppContext, shutdown: Arc<AtomicBool>) -> Result<()> {
+fn install_shutdown(
+    ctx: &AppContext,
+    state: Arc<Mutex<Store>>,
+    db: Arc<Database>,
+    shutdown: Arc<AtomicBool>,
+) -> Result<()> {
     let wake_ctx = ctx.clone();
     ctrlc::set_handler(move || {
-        shutdown.store(true, Ordering::SeqCst);
-        ipc::wake(&wake_ctx);
+        let first = !shutdown.swap(true, Ordering::SeqCst);
+        if first && ipc::wake(&wake_ctx) {
+            return;
+        }
+        // If the socket path was unlinked (or a second signal arrived), wake
+        // cannot unblock `listener.incoming()`. Persist the shutdown heartbeat
+        // under the store lock so no redb write transaction is in flight, clean
+        // up, and exit cleanly.
+        let _guard = state.lock().map(|mut store| {
+            store.heartbeat();
+            let _ = db::persist_heartbeats(&db, &store);
+            store
+        });
+        cleanup(&wake_ctx);
+        std::process::exit(0);
     })
     .context("install signal handler")?;
     Ok(())

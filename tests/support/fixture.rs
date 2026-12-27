@@ -52,7 +52,29 @@ fn main() {
             std::thread::sleep(Duration::from_secs(1));
         }
     } else if name == "claude" && args == ["agents", "--json"] {
-        println!("[]");
+        if let Ok(marker) = env::var("FIXTURE_CLAUDE_STARTED_FILE") {
+            let _ = fs::write(marker, "started");
+        }
+        if let Ok(delay_file) = env::var("FIXTURE_CLAUDE_DELAY_ONCE_FILE")
+            && let Ok(text) = fs::read_to_string(&delay_file)
+        {
+            let _ = fs::remove_file(&delay_file);
+            if let Ok(ms) = text.trim().parse::<u64>() {
+                std::thread::sleep(Duration::from_millis(ms));
+            }
+        }
+        if let Ok(fail_file) = env::var("FIXTURE_CLAUDE_FAIL_ONCE_FILE")
+            && fs::remove_file(&fail_file).is_ok()
+        {
+            std::process::exit(1);
+        }
+        if let Ok(file) = env::var("FIXTURE_CLAUDE_AGENTS_FILE")
+            && let Ok(text) = fs::read_to_string(file)
+        {
+            print!("{text}");
+        } else {
+            println!("[]");
+        }
     } else if name == "opencode" && args.first().map(String::as_str) == Some("session") {
         if let Ok(export) = env::var("FIXTURE_OPENCODE_EXPORT") {
             print!("{export}");

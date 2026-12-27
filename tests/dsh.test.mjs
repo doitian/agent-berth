@@ -188,6 +188,11 @@ function boot({
       const ids = stored.global.archivedSessionIds
       ids.splice(ids.indexOf(target.id), 1)
     },
+    openSession(target) {
+      open.push(target)
+      for (const listener of listeners.get("session/created") ?? []) listener(target)
+      pending()
+    },
     emit(type, target = session, data = {}) {
       for (const listener of listeners.get("session/event") ?? []) {
         listener(target, { type, data })
@@ -431,4 +436,25 @@ test("rows an earlier process left for archived sessions are cleared over the si
   const cleared = app.reports.length
   app.notifyWorkspaceChange()
   assert.equal(app.reports.length, cleared)
+})
+
+test("sessions opened after plugin load are reported via lifecycle or first event", () => {
+  const app = boot({ sessions: [session] })
+  app.flushInitial()
+  assert.deepEqual(app.reports.at(-1).status, { [session.id]: "idle" })
+
+  const later = { id: "session-later", header: { cwd: "/work2" } }
+  app.openSession(later)
+  assert.deepEqual(app.reports.at(-1).status, { [later.id]: "idle" })
+  assert.equal(app.reports.at(-1).cwd, "/work2")
+
+  const viaEvent = { id: "session-event-only", header: { cwd: "/work3" } }
+  app.emit("system/message", viaEvent, {})
+  assert.deepEqual(app.reports.at(-1).status, { [viaEvent.id]: "idle" })
+  assert.equal(app.reports.at(-1).cwd, "/work3")
+
+  // Subsequent non-reported events on an already-tracked session still send nothing.
+  const count = app.reports.length
+  app.emit("tool/call", viaEvent, { id: "call-2" })
+  assert.equal(app.reports.length, count)
 })

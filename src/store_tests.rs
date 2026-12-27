@@ -1145,6 +1145,46 @@ fn persistent_plugin_stays_active_without_heartbeats_and_exits_on_eof() {
 }
 
 #[test]
+fn disconnect_refreshes_last_report_ms_so_long_idle_session_and_memo_survive_prune() {
+    let mut store = Store::default();
+    let now = now_ms();
+    store
+        .update(
+            "omp",
+            json!({
+                "id": "inst",
+                "pid": std::process::id(),
+                "cwd": "/work",
+                "status": {"s1": "idle"}
+            }),
+        )
+        .unwrap();
+    store.mark_connected("omp", "inst", 7);
+    store.set_memo("omp", "s1", "important note");
+    // Simulate a persistent session that sat idle for 8 days (> 7d retention).
+    let eight_days_ms = 8 * 24 * 60 * 60 * 1000;
+    store
+        .snapshots
+        .get_mut("omp")
+        .unwrap()
+        .get_mut("inst")
+        .unwrap()
+        .last_report_ms = now.saturating_sub(eight_days_ms);
+
+    // Connected snapshot is protected from pruning.
+    assert!(!store.prune(now, SESSION_RETENTION));
+    assert_eq!(store.memo("omp", "s1"), Some("important note"));
+
+    // Closing the socket refreshes last_report_ms so retention and --idle run from close time.
+    let exited = store.disconnect(7);
+    assert_eq!(exited, vec![("omp".to_string(), "inst".to_string())]);
+    assert!(store.snapshots["omp"]["inst"].last_report_ms >= now);
+    assert!(!store.prune(now_ms(), SESSION_RETENTION));
+    assert_eq!(store.memo("omp", "s1"), Some("important note"));
+    assert_eq!(store.resumable(Some(Duration::from_secs(20 * 60))).len(), 1);
+}
+
+#[test]
 fn non_persistent_plugin_liveness_follows_pid_alive() {
     let mut store = Store::default();
     store

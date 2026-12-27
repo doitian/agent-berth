@@ -343,6 +343,15 @@ export function apply(ctx) {
   ctx.on("session/event", (session, event) => {
     const id = session?.id
     if (typeof id !== "string" || !id) return
+    // A session opened or restored after plugin load needs its first report
+    // even if its initial event is not in REPORTED.
+    if (!sessions.has(id) && !cleared.has(id) && !REPORTED.has(event?.type)) {
+      if (!archive().has(id)) {
+        entry(id, session)
+        schedule()
+      }
+      return
+    }
     if (!REPORTED.has(event?.type)) return
     const data = event?.data ?? {}
     const state = entry(id, session)
@@ -388,6 +397,15 @@ export function apply(ctx) {
     if (!sessions.delete(id)) return
     report(id)
   })
+
+  for (const eventName of [
+    "session/created",
+    "session/opened",
+    "session/loaded",
+    "session/restored",
+  ]) {
+    ctx.on(eventName, () => schedule())
+  }
 
   watchStore()
   schedule()

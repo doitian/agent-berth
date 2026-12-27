@@ -440,3 +440,23 @@ fn desktop_send_prompts_a_sonnet_run_to_message_the_session() {
         "Do not reply to the sender; this session exits as soon as the message is delivered. Send a message to the session with session ID sid-1: rebase onto main"
     );
 }
+
+#[test]
+fn claude_fs_signature_tracks_job_state_and_ignores_timeline_and_tmp() {
+    let root = tempfile::tempdir().unwrap();
+    let ctx = Context::for_test(root.path(), &root.path().join("agent-berth"));
+    let job = ctx.claude_config_dir.join("jobs/job-1");
+    std::fs::create_dir_all(job.join("tmp")).unwrap();
+    std::fs::write(job.join("state.json"), r#"{"state":"working"}"#).unwrap();
+
+    let sig1 = claude_fs_signature(&ctx);
+
+    // Churn in timeline.jsonl and tmp/ must not change the signature.
+    std::fs::write(job.join("timeline.jsonl"), "event 1\n").unwrap();
+    std::fs::write(job.join("tmp/scratch"), "temp").unwrap();
+    assert_eq!(claude_fs_signature(&ctx), sig1);
+
+    // Rewriting state.json changes the signature.
+    std::fs::write(job.join("state.json"), r#"{"state":"done","extra":true}"#).unwrap();
+    assert_ne!(claude_fs_signature(&ctx), sig1);
+}
