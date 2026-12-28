@@ -1520,3 +1520,69 @@ fn prune_drops_memos_of_dead_sessions() {
     assert_eq!(store.memo("claude", "abc"), Some("note"));
     assert_eq!(store.memo("claude", "ghost"), None);
 }
+
+#[test]
+fn seq_increments_on_state_changes_and_stays_flat_on_noops() {
+    let mut store = Store::default();
+    assert_eq!(store.seq(), 0);
+
+    // Ignored hook does not bump seq.
+    store
+        .update(
+            "claude",
+            serde_json::json!({"session_id":"ghost","hook_event_name":"Stop"}),
+        )
+        .unwrap();
+    assert_eq!(store.seq(), 0);
+
+    // Real hook bumps seq; repeated identical hook does not.
+    store
+        .update(
+            "claude",
+            serde_json::json!({"session_id":"s1","hook_event_name":"UserPromptSubmit","cwd":"/work"}),
+        )
+        .unwrap();
+    let s1 = store.seq();
+    assert!(s1 > 0);
+    store
+        .update(
+            "claude",
+            serde_json::json!({"session_id":"s1","hook_event_name":"PreToolUse","cwd":"/work"}),
+        )
+        .unwrap();
+    assert_eq!(store.seq(), s1);
+
+    // Memo bumps only when changed.
+    assert!(store.set_memo("claude", "s1", "hello"));
+    let s2 = store.seq();
+    assert!(s2 > s1);
+    assert!(!store.set_memo("claude", "s1", "  hello  "));
+    assert_eq!(store.seq(), s2);
+
+    // Snapshot, mark_connected, and disconnect bump seq; duplicate snapshot does not.
+    let snap = serde_json::json!({"id":"inst","cwd":"/work","status":{"p1":"busy"}});
+    store.update("omp", snap.clone()).unwrap();
+    let s3 = store.seq();
+    assert!(s3 > s2);
+    store.update("omp", snap).unwrap();
+    assert_eq!(store.seq(), s3);
+
+    assert!(store.mark_connected("omp", "inst", 7));
+    let s4 = store.seq();
+    assert!(s4 > s3);
+    assert!(!store.mark_connected("omp", "inst", 7));
+    assert_eq!(store.seq(), s4);
+
+    assert!(!store.disconnect(7).is_empty());
+    let s5 = store.seq();
+    assert!(s5 > s4);
+
+    // Quiet set bumps only on actual change.
+    let mut quiet = BTreeMap::new();
+    quiet.insert("dsh".into(), BTreeSet::from(["q1".into()]));
+    assert!(store.set_quiet(quiet.clone()));
+    let s6 = store.seq();
+    assert!(s6 > s5);
+    assert!(!store.set_quiet(quiet));
+    assert_eq!(store.seq(), s6);
+}

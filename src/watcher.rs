@@ -2,17 +2,17 @@ use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex, RwLock, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use ::notify::event::ModifyKind;
 use ::notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
-use redb::Database;
 
-use crate::db;
+use crate::db::{self, DbWrite};
 use crate::paths::Context as AppContext;
 use crate::providers;
+use crate::server::{DbWriterHandle, WakeHandle};
 use crate::store::{Change, SESSION_RETENTION, Store, now_ms};
 
 const COALESCE: Duration = Duration::from_millis(100);
@@ -105,8 +105,9 @@ pub struct PreparedWatcher {
 impl PreparedWatcher {
     pub fn spawn(
         self,
-        state: Arc<Mutex<Store>>,
-        db: Arc<Database>,
+        state: Arc<RwLock<Store>>,
+        db_writer: DbWriterHandle,
+        wake: WakeHandle,
         shutdown: Arc<AtomicBool>,
         last_prune: Arc<Mutex<Instant>>,
     ) -> WatcherHandle {
@@ -219,7 +220,8 @@ impl PreparedWatcher {
                         &ctx,
                         fs_dirty,
                         &state,
-                        &db,
+                        &db_writer,
+                        &wake,
                         &shutdown,
                         &last_prune,
                         &fallback,
@@ -234,10 +236,17 @@ impl PreparedWatcher {
                 let now = Instant::now();
                 let due = pending_reconcile.take_due(now);
                 if due.codex {
-                    run_codex_discover(&ctx, &state, &db, &shutdown, &last_prune);
+                    run_codex_discover(&ctx, &state, &db_writer, &wake, &shutdown, &last_prune);
                 }
                 if due.claude {
-                    run_claude_archive_reconcile(&ctx, &state, &db, &shutdown, &last_prune);
+                    run_claude_archive_reconcile(
+                        &ctx,
+                        &state,
+                        &db_writer,
+                        &wake,
+                        &shutdown,
+                        &last_prune,
+                    );
                 }
                 if let Some((deadline, attempt)) = claude_retry
                     && now >= deadline
@@ -246,7 +255,15 @@ impl PreparedWatcher {
                     last_claude_attempt = Some(Instant::now());
                     let snapshot = providers::claude::fetch_discovery(&ctx, true);
                     let failed = snapshot.agents_failed();
-                    apply_claude_snapshot(&ctx, &snapshot, &state, &db, &shutdown, &last_prune);
+                    apply_claude_snapshot(
+                        &ctx,
+                        &snapshot,
+                        &state,
+                        &db_writer,
+                        &wake,
+                        &shutdown,
+                        &last_prune,
+                    );
                     if failed {
                         fallback.claude_retry.store(true, Ordering::Relaxed);
                         let next_attempt = attempt + 1;
@@ -268,7 +285,15 @@ impl PreparedWatcher {
                     last_claude_attempt = Some(Instant::now());
                     let snapshot = providers::claude::fetch_discovery(&ctx, true);
                     let failed = snapshot.agents_failed();
-                    apply_claude_snapshot(&ctx, &snapshot, &state, &db, &shutdown, &last_prune);
+                    apply_claude_snapshot(
+                        &ctx,
+                        &snapshot,
+                        &state,
+                        &db_writer,
+                        &wake,
+                        &shutdown,
+                        &last_prune,
+                    );
                     fallback.claude_retry.store(failed, Ordering::Relaxed);
                 }
             }
@@ -762,64 +787,101 @@ fn process_msg(
 }
 
 /// Returns true when a Claude `agents --json` fetch failed and needs a retry.
+#[allow(clippy::too_many_arguments)]
 fn apply_dirty(
     ctx: &AppContext,
     dirty: Dirty,
-    state: &Mutex<Store>,
-    db: &Database,
+    state: &RwLock<Store>,
+    db_writer: &DbWriterHandle,
+    wake: &WakeHandle,
     shutdown: &AtomicBool,
     last_prune: &Mutex<Instant>,
     fallback: &WatchFallback,
 ) -> bool {
     if dirty.dsh {
         let quiet = crate::store::read_quiet(ctx);
-        if let Ok(mut store) = state.lock() {
-            store.quiet = quiet;
+        let changed = state
+            .read()
+            .map(|store| store.quiet != quiet)
+            .unwrap_or(false);
+        if changed
+            && let Ok(mut store) = state.write()
+            && store.set_quiet(quiet)
+        {
+            wake.wake();
         }
     }
     if dirty.codex {
-        run_codex_discover(ctx, state, db, shutdown, last_prune);
+        run_codex_discover(ctx, state, db_writer, wake, shutdown, last_prune);
     }
     if dirty.claude {
         let snapshot = providers::claude::fetch_discovery(ctx, true);
         let failed = snapshot.agents_failed();
-        apply_claude_snapshot(ctx, &snapshot, state, db, shutdown, last_prune);
+        apply_claude_snapshot(ctx, &snapshot, state, db_writer, wake, shutdown, last_prune);
         fallback.claude_retry.store(failed, Ordering::Relaxed);
         return failed;
     }
     false
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn refresh_for_query(
     ctx: &AppContext,
     fallback: &WatchFallback,
     notifier: Option<&WatcherNotifier>,
-    state: &Mutex<Store>,
-    db: &Database,
+    state: &RwLock<Store>,
+    db_writer: &DbWriterHandle,
+    wake: &WakeHandle,
     shutdown: &AtomicBool,
     last_prune: &Mutex<Instant>,
 ) {
     // Metadata-cached quiet-set read (single stat when unchanged) so newly
     // archived DSH sessions hide immediately even within the coalesce window.
     let quiet = crate::store::read_quiet(ctx);
-    if let Ok(mut store) = state.lock() {
-        store.quiet = quiet;
+    let quiet_changed = state
+        .read()
+        .map(|store| store.quiet != quiet)
+        .unwrap_or(false);
+    if quiet_changed
+        && let Ok(mut store) = state.write()
+        && store.set_quiet(quiet)
+    {
+        wake.wake();
     }
     if fallback.codex.load(Ordering::Relaxed) {
-        run_codex_discover(ctx, state, db, shutdown, last_prune);
-    } else if let Ok(mut store) = state.lock()
-        && !shutdown.load(Ordering::Acquire)
-        && let Some(bucket) = store.hooks.get_mut("codex")
-        && providers::codex::refresh_titles(ctx, bucket)
-    {
-        // Metadata-cached stat on session_index.jsonl catches appends on
-        // still-open file descriptors where macOS FSEvents defers events.
-        persist_discovered(db, &mut store, "codex", last_prune);
+        run_codex_discover(ctx, state, db_writer, wake, shutdown, last_prune);
+    } else {
+        let needs_titles = state
+            .read()
+            .ok()
+            .and_then(|store| {
+                store
+                    .hooks
+                    .get("codex")
+                    .map(|bucket| providers::codex::needs_title_refresh(ctx, bucket))
+            })
+            .unwrap_or(false);
+        if needs_titles && !shutdown.load(Ordering::Acquire) {
+            let mut changed = false;
+            if let Ok(mut store) = state.write()
+                && !shutdown.load(Ordering::Acquire)
+                && let Some(change) = store.apply_hooks_discovery("codex", |bucket| {
+                    providers::codex::refresh_titles(ctx, bucket)
+                })
+            {
+                let write = build_discovered_write(&mut store, &change, db_writer, last_prune);
+                db_writer.submit_detached(write);
+                changed = true;
+            }
+            if changed {
+                wake.wake();
+            }
+        }
     }
     if fallback.claude.load(Ordering::Relaxed) {
         // Non-blocking stale-while-revalidate + cooldown in list_agents_cached.
         let snapshot = providers::claude::fetch_discovery(ctx, false);
-        apply_claude_snapshot(ctx, &snapshot, state, db, shutdown, last_prune);
+        apply_claude_snapshot(ctx, &snapshot, state, db_writer, wake, shutdown, last_prune);
     } else if fallback.claude_retry.load(Ordering::Relaxed) {
         // Retry asynchronously on the watcher thread (rate-limited by
         // CLAUDE_QUERY_RETRY_COOLDOWN) so List*/Stats requests never block.
@@ -827,91 +889,103 @@ pub fn refresh_for_query(
             notifier.trigger_claude_retry();
         } else {
             let snapshot = providers::claude::fetch_discovery(ctx, false);
-            apply_claude_snapshot(ctx, &snapshot, state, db, shutdown, last_prune);
+            apply_claude_snapshot(ctx, &snapshot, state, db_writer, wake, shutdown, last_prune);
         }
     }
 }
 
 fn run_codex_discover(
     ctx: &AppContext,
-    state: &Mutex<Store>,
-    db: &Database,
+    state: &RwLock<Store>,
+    db_writer: &DbWriterHandle,
+    wake: &WakeHandle,
     shutdown: &AtomicBool,
     last_prune: &Mutex<Instant>,
 ) {
     let Some(discovery) = providers::lookup("codex").and_then(|p| p.discovery()) else {
         return;
     };
-    let Ok(mut store) = state.lock() else {
-        return;
-    };
-    if shutdown.load(Ordering::Acquire) {
-        return;
+    {
+        let Ok(mut store) = state.write() else {
+            return;
+        };
+        if shutdown.load(Ordering::Acquire) {
+            return;
+        }
+        let Some(change) =
+            store.apply_hooks_discovery("codex", |bucket| discovery.discover(ctx, bucket))
+        else {
+            return;
+        };
+        let write = build_discovered_write(&mut store, &change, db_writer, last_prune);
+        db_writer.submit_detached(write);
     }
-    let bucket = store.hooks.entry("codex".into()).or_default();
-    if !discovery.discover(ctx, bucket) {
-        return;
-    }
-    persist_discovered(db, &mut store, "codex", last_prune);
+    wake.wake();
 }
 
 fn run_claude_archive_reconcile(
     ctx: &AppContext,
-    state: &Mutex<Store>,
-    db: &Database,
+    state: &RwLock<Store>,
+    db_writer: &DbWriterHandle,
+    wake: &WakeHandle,
     shutdown: &AtomicBool,
     last_prune: &Mutex<Instant>,
 ) {
-    let Ok(mut store) = state.lock() else {
-        return;
-    };
-    if shutdown.load(Ordering::Acquire) {
-        return;
+    {
+        let Ok(mut store) = state.write() else {
+            return;
+        };
+        if shutdown.load(Ordering::Acquire) {
+            return;
+        }
+        let Some(change) = store.apply_hooks_discovery("claude", |bucket| {
+            providers::claude::drop_archived_only(ctx, bucket)
+        }) else {
+            return;
+        };
+        let write = build_discovered_write(&mut store, &change, db_writer, last_prune);
+        db_writer.submit_detached(write);
     }
-    let bucket = store.hooks.entry("claude".into()).or_default();
-    if !providers::claude::drop_archived_only(ctx, bucket) {
-        return;
-    }
-    persist_discovered(db, &mut store, "claude", last_prune);
+    wake.wake();
 }
 
 fn apply_claude_snapshot(
     ctx: &AppContext,
     snapshot: &providers::claude::ClaudeDiscovery,
-    state: &Mutex<Store>,
-    db: &Database,
+    state: &RwLock<Store>,
+    db_writer: &DbWriterHandle,
+    wake: &WakeHandle,
     shutdown: &AtomicBool,
     last_prune: &Mutex<Instant>,
 ) {
-    let Ok(mut store) = state.lock() else {
-        return;
-    };
-    if shutdown.load(Ordering::Acquire) {
-        return;
+    {
+        let Ok(mut store) = state.write() else {
+            return;
+        };
+        if shutdown.load(Ordering::Acquire) {
+            return;
+        }
+        let Some(change) = store.apply_hooks_discovery("claude", |bucket| {
+            providers::claude::apply_discovery(ctx, bucket, snapshot)
+        }) else {
+            return;
+        };
+        let write = build_discovered_write(&mut store, &change, db_writer, last_prune);
+        db_writer.submit_detached(write);
     }
-    let bucket = store.hooks.entry("claude".into()).or_default();
-    if !providers::claude::apply_discovery(ctx, bucket, snapshot) {
-        return;
-    }
-    persist_discovered(db, &mut store, "claude", last_prune);
+    wake.wake();
 }
 
-fn persist_discovered(
-    db: &Database,
+fn build_discovered_write(
     store: &mut Store,
-    provider: &str,
+    change: &Change,
+    db_writer: &DbWriterHandle,
     last_prune: &Mutex<Instant>,
-) {
-    if maybe_prune(store, last_prune) {
-        let _ = db::persist_all(db, store);
+) -> DbWrite {
+    if db_writer.is_dirty() || maybe_prune(store, last_prune) {
+        DbWrite::Full(Box::new(db::snapshot_all(store)))
     } else {
-        let _ = db::persist_change(
-            db,
-            store,
-            &Change::Hooks {
-                provider: provider.into(),
-            },
-        );
+        DbWrite::batch(db::batch_for_change(store, change))
     }
 }
 

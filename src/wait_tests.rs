@@ -150,3 +150,34 @@ fn reasons_name_the_session_and_counts() {
         format!("{name} did not end a turn within 90s (status running, turns_ended 2, was 2)")
     );
 }
+
+#[test]
+fn watch_slice_sleeps_full_timeout_when_server_reports_exit() {
+    let remaining = Duration::from_secs(60);
+    let now = 10_000;
+
+    let mut persistent_plugin = session("running", 0);
+    persistent_plugin.kind = SessionKind::Plugin;
+    persistent_plugin.connected = true;
+    assert_eq!(
+        watch_slice(Some(&persistent_plugin), remaining, now),
+        remaining
+    );
+
+    let mut desktop_hook = session("running", 0);
+    desktop_hook.source = Source::Desktop;
+    assert_eq!(watch_slice(Some(&desktop_hook), remaining, now), remaining);
+
+    let cli_hook = session("running", 0);
+    assert_eq!(watch_slice(Some(&cli_hook), remaining, now), LIVENESS_CHECK);
+
+    let mut pidless_plugin = session("running", 0);
+    pidless_plugin.kind = SessionKind::Plugin;
+    pidless_plugin.connected = false;
+    pidless_plugin.pid = None;
+    pidless_plugin.last_report_ms = now - 2_000;
+    assert_eq!(
+        watch_slice(Some(&pidless_plugin), remaining, now),
+        Duration::from_millis(3_001)
+    );
+}

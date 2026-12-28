@@ -167,6 +167,26 @@ impl Default for AgentSession {
 }
 
 impl AgentSession {
+    pub(crate) fn same_persistent_state(&self, other: &Self) -> bool {
+        self.status == other.status
+            && self.source == other.source
+            && self.pid == other.pid
+            && self.parent_id == other.parent_id
+            && self.background_only == other.background_only
+            && self.cwd == other.cwd
+            && self.cmdline == other.cmdline
+            && self.created_ms == other.created_ms
+            && (self.last_report_ms == 0) == (other.last_report_ms == 0)
+            && self.exited == other.exited
+            && self.discovered == other.discovered
+            && self.hooked == other.hooked
+            && self.title == other.title
+            && self.transcript_path == other.transcript_path
+            && self.turns_started == other.turns_started
+            && self.turns_ended == other.turns_ended
+            && self.delegator == other.delegator
+    }
+
     pub fn apply(&mut self, event: &AgentEvent) {
         self.source = event.source;
         if event.pid.is_some() {

@@ -1,3 +1,4 @@
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -29,10 +30,62 @@ fn packed_manual(packed: u64) -> bool {
     packed & MANUAL_REMOVAL != 0
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HookDelta {
+    pub provider: String,
+    pub upserted: Vec<String>,
+    pub removed: Vec<String>,
+    pub prune_stale: bool,
+    pub cleared_removed: Vec<String>,
+}
+
+impl HookDelta {
+    pub fn has_changes(&self) -> bool {
+        !self.upserted.is_empty()
+            || !self.removed.is_empty()
+            || self.prune_stale
+            || !self.cleared_removed.is_empty()
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SnapshotDelta {
+    pub provider: String,
+    pub instance: String,
+    pub snapshot_changed: bool,
+    pub hosted_changed: bool,
+    pub turns_changed: Vec<String>,
+    pub delegators_changed: Vec<String>,
+    pub cleared_removed: Vec<String>,
+}
+
+impl SnapshotDelta {
+    pub fn has_changes(&self) -> bool {
+        self.snapshot_changed
+            || self.hosted_changed
+            || !self.turns_changed.is_empty()
+            || !self.delegators_changed.is_empty()
+            || !self.cleared_removed.is_empty()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Change {
-    Hooks { provider: String },
-    Snapshot { provider: String, instance: String },
+    Hooks(HookDelta),
+    Snapshot(SnapshotDelta),
+}
+
+impl Change {
+    pub fn has_persistent_changes(&self) -> bool {
+        match self {
+            Self::Hooks(delta) => delta.has_changes(),
+            Self::Snapshot(delta) => delta.has_changes(),
+        }
+    }
+
+    pub fn is_hooks(&self) -> bool {
+        matches!(self, Self::Hooks(_))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -42,7 +95,7 @@ pub enum SessionKind {
     Plugin,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PluginSnapshot {
     #[serde(default)]
     pub status: BTreeMap<String, String>,
@@ -75,6 +128,23 @@ pub struct PluginSnapshot {
     /// True once a persistent plugin connection has closed with EOF.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub exited: bool,
+}
+
+impl PluginSnapshot {
+    pub(crate) fn same_persistent_state(&self, other: &Self) -> bool {
+        self.status == other.status
+            && self.blocking == other.blocking
+            && self.titles == other.titles
+            && self.cwd == other.cwd
+            && self.cmdline == other.cmdline
+            && self.pid == other.pid
+            && self.created_ms == other.created_ms
+            && (self.last_report_ms == 0) == (other.last_report_ms == 0)
+            && self.front == other.front
+            && self.tabs == other.tabs
+            && self.desktop == other.desktop
+            && self.exited == other.exited
+    }
 }
 
 /// Turn edges seen for a plugin session, which reports levels rather than
@@ -144,6 +214,9 @@ pub struct Store {
     /// Delegator ids of plugin sessions, per provider and session.
     #[serde(default)]
     pub delegators: BTreeMap<String, BTreeMap<String, String>>,
+    /// Monotonic in-memory version bumped on every observable state change.
+    #[serde(skip)]
+    pub(crate) seq: u64,
 }
 
 impl Default for Store {
@@ -161,6 +234,7 @@ impl Default for Store {
             memos: BTreeMap::new(),
             turns: BTreeMap::new(),
             delegators: BTreeMap::new(),
+            seq: 0,
         }
     }
 }
@@ -275,15 +349,30 @@ impl Store {
         }
     }
 
+    pub fn seq(&self) -> u64 {
+        self.seq
+    }
+
+    pub(crate) fn bump_seq(&mut self) {
+        self.seq = self.seq.wrapping_add(1);
+    }
+
     pub fn heartbeat(&mut self) {
         self.last_heartbeat_ms = now_ms();
     }
 
-    pub fn mark_connected(&mut self, provider: &str, instance: &str, conn_id: u64) {
-        self.connected
+    pub fn mark_connected(&mut self, provider: &str, instance: &str, conn_id: u64) -> bool {
+        let prev = self
+            .connected
             .entry(provider.to_string())
             .or_default()
             .insert(instance.to_string(), conn_id);
+        if prev.is_none() {
+            self.bump_seq();
+            true
+        } else {
+            false
+        }
     }
 
     pub fn is_connected(&self, provider: &str, instance: &str) -> bool {
@@ -321,6 +410,9 @@ impl Store {
                 exited.push((provider, instance));
             }
         }
+        if !exited.is_empty() {
+            self.bump_seq();
+        }
         exited
     }
 
@@ -330,20 +422,26 @@ impl Store {
         }
         if payload.get("hook_event_name").is_some() || payload.get("hookEventName").is_some() {
             let sid = crate::status::session_key(&payload);
-            if let Some(sid) = &sid {
-                self.clear_if_resumed(provider, sid);
+            let mut cleared_removed = Vec::new();
+            if let Some(sid) = &sid
+                && self.clear_if_resumed(provider, sid)
+            {
+                cleared_removed.push(sid.clone());
             }
-            let before = sid
+            let before_status = sid
                 .as_deref()
                 .map(|sid| self.hook_status(provider, sid))
                 .unwrap_or_default();
             let bucket = self.hooks.entry(provider.to_string()).or_default();
+            let len_before = bucket.len();
+            let before_session = sid.as_deref().and_then(|sid| bucket.get(sid).cloned());
+            let had_sid = before_session.is_some();
             let ending = string_field(&payload, &["hook_event_name", "hookEventName"])
                 .is_some_and(|name| name.eq_ignore_ascii_case("SessionEnd"));
             let ended = sid
                 .as_ref()
                 .filter(|_| ending)
-                .and_then(|sid| bucket.get(sid).cloned());
+                .and_then(|_| before_session.clone());
             providers::apply_hook(provider, bucket, &payload);
             if let (Some(sid), Some(mut session)) = (&sid, ended) {
                 session.status = AgentStatus::Done;
@@ -354,13 +452,39 @@ impl Store {
             {
                 touch_session(session, &payload, provider);
             }
+            let after_session = sid.as_deref().and_then(|sid| bucket.get(sid));
+            let has_sid = after_session.is_some();
+            let expected_len = len_before - usize::from(had_sid) + usize::from(has_sid);
+            let prune_stale = bucket.len() != expected_len;
+            let mut upserted = Vec::new();
+            let mut removed = Vec::new();
+            if let Some(sid) = &sid {
+                match (before_session.as_ref(), after_session) {
+                    (Some(before), Some(after)) => {
+                        if !before.same_persistent_state(after) {
+                            upserted.push(sid.clone());
+                        }
+                    }
+                    (None, Some(_)) => upserted.push(sid.clone()),
+                    (Some(_), None) => removed.push(sid.clone()),
+                    (None, None) => {}
+                }
+            }
             if let Some(sid) = &sid {
                 let after = self.hook_status(provider, sid);
-                self.note_revival(provider, sid, before, after);
+                self.note_revival(provider, sid, before_status, after);
             }
-            return Ok(Change::Hooks {
+            let delta = HookDelta {
                 provider: provider.to_string(),
-            });
+                upserted,
+                removed,
+                prune_stale,
+                cleared_removed,
+            };
+            if delta.has_changes() {
+                self.bump_seq();
+            }
+            return Ok(Change::Hooks(delta));
         }
         let instance = payload
             .get("id")
@@ -383,8 +507,11 @@ impl Store {
             }
             status.insert(sid.clone(), kind.to_string());
         }
+        let mut cleared_removed = Vec::new();
         for sid in status.keys() {
-            self.clear_if_resumed(provider, sid);
+            if self.clear_if_resumed(provider, sid) {
+                cleared_removed.push(sid.clone());
+            }
         }
         let blocking = match payload.get("blocking") {
             None => Vec::new(),
@@ -434,11 +561,10 @@ impl Store {
             }
             Some(_) => anyhow::bail!("tabs must be an array of strings"),
         };
-        let existing = self
+        let created_ms = self
             .snapshots
             .get(provider)
-            .and_then(|instances| instances.get(instance));
-        let created_ms = existing
+            .and_then(|instances| instances.get(instance))
             .map(|existing| existing.created_ms)
             .filter(|created| *created > 0)
             .unwrap_or_else(now_ms);
@@ -447,15 +573,31 @@ impl Store {
             .keys()
             .map(|sid| (sid.clone(), self.snapshot_status(provider, sid)))
             .collect();
-        let turns = self.turns.entry(provider.to_string()).or_default();
-        for (sid, kind) in &status {
-            let busy = blocking.contains(sid) || matches!(kind.as_str(), "busy" | "retry");
-            turns.entry(sid.clone()).or_default().report(busy);
+        let mut turns_changed = Vec::new();
+        {
+            let turns = self.turns.entry(provider.to_string()).or_default();
+            for (sid, kind) in &status {
+                let busy = blocking.contains(sid) || matches!(kind.as_str(), "busy" | "retry");
+                let entry = turns.entry(sid.clone());
+                let prev = match &entry {
+                    Entry::Occupied(occupied) => Some(*occupied.get()),
+                    Entry::Vacant(_) => None,
+                };
+                let counts = entry.or_default();
+                counts.report(busy);
+                if prev != Some(*counts) {
+                    turns_changed.push(sid.clone());
+                }
+            }
         }
+        let mut delegators_changed = Vec::new();
         if let Some(delegator) = string_field(&payload, &["delegator"]) {
             let delegators = self.delegators.entry(provider.to_string()).or_default();
             for sid in status.keys().chain(tabs.iter().flatten()) {
-                delegators.insert(sid.clone(), delegator.to_string());
+                if delegators.get(sid).map(String::as_str) != Some(delegator) {
+                    delegators.insert(sid.clone(), delegator.to_string());
+                    delegators_changed.push(sid.clone());
+                }
             }
         }
         let snapshot = PluginSnapshot {
@@ -472,6 +614,11 @@ impl Store {
             desktop: payload.get("source").and_then(Value::as_str) == Some("desktop"),
             exited: false,
         };
+        let snapshot_changed = self
+            .snapshots
+            .get(provider)
+            .and_then(|instances| instances.get(instance))
+            .is_none_or(|prev| !prev.same_persistent_state(&snapshot));
         self.snapshots
             .entry(provider.to_string())
             .or_default()
@@ -480,14 +627,26 @@ impl Store {
             let after = self.snapshot_status(provider, &sid);
             self.note_revival(provider, &sid, before, after);
         }
+        let mut hosted_changed = false;
         if let Some(tabs) = hosted_tabs {
             let hosted = self.hosted.entry(provider.to_string()).or_default();
-            hosted.extend(tabs);
+            for tab in tabs {
+                hosted_changed |= hosted.insert(tab);
+            }
         }
-        Ok(Change::Snapshot {
+        let delta = SnapshotDelta {
             provider: provider.to_string(),
             instance: instance.to_string(),
-        })
+            snapshot_changed,
+            hosted_changed,
+            turns_changed,
+            delegators_changed,
+            cleared_removed,
+        };
+        if delta.has_changes() {
+            self.bump_seq();
+        }
+        Ok(Change::Snapshot(delta))
     }
 
     /// Hides a session the user removed. The mark stays, so a later idle or
@@ -514,19 +673,27 @@ impl Store {
                 self.revived.remove(provider);
             }
         }
+        self.bump_seq();
         packed
     }
 
-    pub fn clear_removed(&mut self, provider: &str, session_id: &str) {
+    pub fn clear_removed(&mut self, provider: &str, session_id: &str) -> bool {
         if let Some(bucket) = self.removed.get_mut(provider) {
-            bucket.remove(session_id);
+            let removed = bucket.remove(session_id).is_some();
+            if bucket.is_empty() {
+                self.removed.remove(provider);
+            }
+            return removed;
         }
+        false
     }
 
     /// A resume's hide is lifted by the next report. A user removal is not.
-    fn clear_if_resumed(&mut self, provider: &str, session_id: &str) {
+    fn clear_if_resumed(&mut self, provider: &str, session_id: &str) -> bool {
         if !self.is_manual_removal(provider, session_id) {
-            self.clear_removed(provider, session_id);
+            self.clear_removed(provider, session_id)
+        } else {
+            false
         }
     }
 
@@ -544,8 +711,17 @@ impl Store {
         })
     }
 
-    pub fn refresh_quiet(&mut self, ctx: &crate::paths::Context) {
-        self.quiet = read_quiet(ctx);
+    pub fn refresh_quiet(&mut self, ctx: &crate::paths::Context) -> bool {
+        self.set_quiet(read_quiet(ctx))
+    }
+
+    pub fn set_quiet(&mut self, quiet: BTreeMap<String, BTreeSet<String>>) -> bool {
+        if self.quiet == quiet {
+            return false;
+        }
+        self.quiet = quiet;
+        self.bump_seq();
+        true
     }
 
     fn is_quiet(&self, provider: &str, session_id: &str) -> bool {
@@ -659,21 +835,31 @@ impl Store {
     }
 
     /// An empty or whitespace-only memo clears the session's note.
-    pub fn set_memo(&mut self, provider: &str, session_id: &str, memo: &str) {
+    /// Returns true if the stored memo changed.
+    pub fn set_memo(&mut self, provider: &str, session_id: &str, memo: &str) -> bool {
         let memo = normalize_memo(memo);
         if memo.is_empty() {
             if let Some(bucket) = self.memos.get_mut(provider) {
-                bucket.remove(session_id);
+                let removed = bucket.remove(session_id).is_some();
                 if bucket.is_empty() {
                     self.memos.remove(provider);
                 }
+                if removed {
+                    self.bump_seq();
+                }
+                return removed;
             }
-        } else {
-            self.memos
-                .entry(provider.to_string())
-                .or_default()
-                .insert(session_id.to_string(), memo);
+            return false;
         }
+        if self.memo(provider, session_id) == Some(memo.as_str()) {
+            return false;
+        }
+        self.memos
+            .entry(provider.to_string())
+            .or_default()
+            .insert(session_id.to_string(), memo);
+        self.bump_seq();
+        true
     }
 
     pub fn memo(&self, provider: &str, session_id: &str) -> Option<&str> {
@@ -683,14 +869,53 @@ impl Store {
             .map(String::as_str)
     }
 
+    pub fn apply_hooks_discovery(
+        &mut self,
+        provider: &str,
+        f: impl FnOnce(&mut BTreeMap<String, AgentSession>) -> bool,
+    ) -> Option<Change> {
+        let bucket = self.hooks.entry(provider.to_string()).or_default();
+        let before = bucket.clone();
+        if !f(bucket) {
+            return None;
+        }
+        let mut upserted = Vec::new();
+        let mut removed = Vec::new();
+        for (sid, after_session) in bucket.iter() {
+            if before.get(sid) != Some(after_session) {
+                upserted.push(sid.clone());
+            }
+        }
+        for sid in before.keys() {
+            if !bucket.contains_key(sid) {
+                removed.push(sid.clone());
+            }
+        }
+        if upserted.is_empty() && removed.is_empty() {
+            return None;
+        }
+        self.bump_seq();
+        Some(Change::Hooks(HookDelta {
+            provider: provider.to_string(),
+            upserted,
+            removed,
+            prune_stale: false,
+            cleared_removed: Vec::new(),
+        }))
+    }
+
     pub fn discover(&mut self, ctx: &crate::paths::Context) -> bool {
-        self.refresh_quiet(ctx);
-        let mut changed = false;
+        let mut changed = self.refresh_quiet(ctx);
         for provider in providers::all() {
             if let Some(discovery) = provider.discovery() {
                 let bucket = self.hooks.entry(provider.name().into()).or_default();
-                changed |= discovery.discover(ctx, bucket);
+                if discovery.discover(ctx, bucket) {
+                    changed = true;
+                }
             }
+        }
+        if changed {
+            self.bump_seq();
         }
         changed
     }
@@ -982,6 +1207,9 @@ impl Store {
             changed |= bucket.len() != before;
         }
         self.delegators.retain(|_, bucket| !bucket.is_empty());
+        if changed {
+            self.bump_seq();
+        }
         changed
     }
 }
