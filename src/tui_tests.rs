@@ -2075,6 +2075,7 @@ fn watch_subscriber_backs_off_permanently_against_pre_watch_server() {
         while !stop_srv.load(Ordering::Acquire) {
             match listener.accept() {
                 Ok((stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
                     let mut reader = BufReader::new(stream);
                     let mut line = String::new();
                     if reader.read_line(&mut line).unwrap_or(0) == 0 {

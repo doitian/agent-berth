@@ -272,3 +272,44 @@ fn reads_github_remote_for_linked_worktree_via_commondir_and_invalidates_on_chan
         Some("owner/second-repo")
     );
 }
+
+#[test]
+fn repo_info_resolves_github_remotes_rewritten_by_instead_of() {
+    let root = tempfile::tempdir().unwrap();
+    let Ok(init) = std::process::Command::new("git")
+        .args(["init", "-b", "main"])
+        .current_dir(root.path())
+        .output()
+    else {
+        return;
+    };
+    if !init.status.success() {
+        return;
+    }
+    std::process::Command::new("git")
+        .args(["config", "url.git@github.com:.insteadOf", "gh:"])
+        .current_dir(root.path())
+        .output()
+        .unwrap();
+    std::process::Command::new("git")
+        .args(["remote", "add", "origin", "gh:owner/rewritten"])
+        .current_dir(root.path())
+        .output()
+        .unwrap();
+    let info = repo_info(root.path()).unwrap();
+    assert_eq!(info.github.as_deref(), Some("owner/rewritten"));
+
+    // Non-origin remote rewritten via insteadOf also resolves when origin is absent.
+    std::process::Command::new("git")
+        .args(["remote", "remove", "origin"])
+        .current_dir(root.path())
+        .output()
+        .unwrap();
+    std::process::Command::new("git")
+        .args(["remote", "add", "upstream", "gh:other/forked-repo"])
+        .current_dir(root.path())
+        .output()
+        .unwrap();
+    let info = repo_info(root.path()).unwrap();
+    assert_eq!(info.github.as_deref(), Some("other/forked-repo"));
+}

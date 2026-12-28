@@ -192,7 +192,7 @@ fn unavailable_approval_context_preserves_permission_waiting() {
 }
 
 #[test]
-fn auto_review_reads_tail_and_handles_chunk_boundaries() {
+fn auto_review_reads_long_turns_over_1mib_and_handles_chunk_boundaries() {
     use std::io::Write;
     let root = tempdir().unwrap();
     let transcript = root.path().join("large-rollout.jsonl");
@@ -200,18 +200,29 @@ fn auto_review_reads_tail_and_handles_chunk_boundaries() {
         "{{\"type\":\"event_msg\",\"payload\":\"{}\"}}\n",
         "x".repeat(1000)
     );
-    let target = "{\"type\":\"turn_context\",\"payload\":{\"turn_id\":\"turn-late\",\"approvals_reviewer\":\"auto_review\"}}\n";
+    let long_turn = "{\"type\":\"turn_context\",\"payload\":{\"turn_id\":\"turn-long\",\"approvals_reviewer\":\"auto_review\"}}\n";
+    let straddling = "{\"type\":\"turn_context\",\"payload\":{\"turn_id\":\"turn-boundary\",\"approvals_reviewer\":\"auto_review\"}}\n";
     let early = "{\"type\":\"turn_context\",\"payload\":{\"turn_id\":\"turn-early\",\"approvals_reviewer\":\"auto_review\"}}\n";
+    // A single line spanning multiple 64 KiB chunks tests linear reassembly.
+    let huge_line = format!(
+        "{{\"type\":\"response_item\",\"payload\":\"{}\"}}\n",
+        "y".repeat(AUTO_REVIEW_CHUNK_BYTES * 3 + 500)
+    );
 
     let mut file = std::fs::File::create(&transcript).unwrap();
     file.write_all(early.as_bytes()).unwrap();
-    // Write more than AUTO_REVIEW_MAX_TAIL_BYTES of filler so `early` is beyond the tail bound.
-    let prefix_lines = (AUTO_REVIEW_MAX_TAIL_BYTES as usize / filler.len()) + 200;
-    for _ in 0..prefix_lines {
+    for _ in 0..400 {
         file.write_all(filler.as_bytes()).unwrap();
     }
-    // Place `target` right across a chunk boundary from the end of the file.
-    file.write_all(target.as_bytes()).unwrap();
+    file.write_all(long_turn.as_bytes()).unwrap();
+    // Write > 2 MiB of tool output (including a multi-chunk line) after `turn-long`.
+    file.write_all(huge_line.as_bytes()).unwrap();
+    let after_long_lines = (2 * 1024 * 1024 / filler.len()) + 50;
+    for _ in 0..after_long_lines {
+        file.write_all(filler.as_bytes()).unwrap();
+    }
+    // Place `straddling` right across a 64 KiB chunk boundary from EOF.
+    file.write_all(straddling.as_bytes()).unwrap();
     let mut tail_len = 0usize;
     while tail_len + filler.len() < AUTO_REVIEW_CHUNK_BYTES - 10 {
         file.write_all(filler.as_bytes()).unwrap();
@@ -221,14 +232,20 @@ fn auto_review_reads_tail_and_handles_chunk_boundaries() {
 
     assert!(uses_auto_review(&json!({
         "hook_event_name":"PermissionRequest",
-        "turn_id":"turn-late",
+        "turn_id":"turn-boundary",
         "transcript_path":transcript
     })));
-    assert!(!uses_auto_review(&json!({
+    assert!(uses_auto_review(&json!({
         "hook_event_name":"PermissionRequest",
-        "turn_id":"turn-early",
+        "turn_id":"turn-long",
         "transcript_path":transcript
     })));
+    // Verify the cap bounds reads on pathological files without writing 64 MiB.
+    assert!(!uses_auto_review_in_file(
+        &transcript,
+        "turn-early",
+        512 * 1024
+    ));
 }
 
 #[cfg(unix)]

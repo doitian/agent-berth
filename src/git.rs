@@ -155,34 +155,46 @@ fn github_remote_for_git_dir(cwd: &Path, git_dir: &Path) -> Option<String> {
         return entry.github.clone();
     }
 
-    let mut github = None;
+    let mut origin = None;
+    let mut origin_unparsed = false;
+    let mut fallback = None;
+    let mut other_unparsed = false;
     let mut has_include = false;
     // Worktree config overrides shared config when extensions.worktreeConfig is enabled.
-    let mut origin_found = false;
     if let Some(wt_path) = worktree_config_path.as_deref()
         && let Ok(text) = std::fs::read_to_string(wt_path)
     {
         let parsed = parse_github_remote_from_config(&text);
         has_include |= parsed.has_include;
-        if parsed.origin.is_some() {
-            github = parsed.origin;
-            origin_found = true;
-        } else if parsed.fallback.is_some() {
-            github = parsed.fallback;
-        }
+        origin = parsed.origin;
+        origin_unparsed |= parsed.origin_unparsed;
+        fallback = parsed.fallback;
+        other_unparsed |= parsed.other_unparsed;
     }
-    if !origin_found && let Ok(text) = std::fs::read_to_string(&config_path) {
+    if origin.is_none()
+        && let Ok(text) = std::fs::read_to_string(&config_path)
+    {
         let parsed = parse_github_remote_from_config(&text);
         has_include |= parsed.has_include;
         if parsed.origin.is_some() {
-            github = parsed.origin;
-        } else if github.is_none() {
-            github = parsed.fallback;
+            origin = parsed.origin;
         }
+        origin_unparsed |= parsed.origin_unparsed;
+        if fallback.is_none() {
+            fallback = parsed.fallback;
+        }
+        other_unparsed |= parsed.other_unparsed;
     }
-    if github.is_none() && has_include {
-        github = github_remote_cmd(cwd);
-    }
+    // Fall back to `git remote -v` when a configured origin (or any remote when
+    // no origin is parsed) didn't parse directly as GitHub, or when an include
+    // is present, so global `url.<base>.insteadOf` rewrites still resolve.
+    let github = if let Some(repo) = origin {
+        Some(repo)
+    } else if origin_unparsed || other_unparsed || has_include {
+        github_remote_cmd(cwd)
+    } else {
+        fallback
+    };
 
     if config_stamp.is_some()
         && let Ok(mut guard) = cache.lock()
@@ -201,14 +213,18 @@ fn github_remote_for_git_dir(cwd: &Path, git_dir: &Path) -> Option<String> {
 
 struct ParsedConfigRemotes {
     origin: Option<String>,
+    origin_unparsed: bool,
     fallback: Option<String>,
+    other_unparsed: bool,
     has_include: bool,
 }
 
 fn parse_github_remote_from_config(text: &str) -> ParsedConfigRemotes {
     let mut current_remote: Option<&str> = None;
     let mut origin = None;
+    let mut origin_unparsed = false;
     let mut fallback = None;
+    let mut other_unparsed = false;
     let mut has_include = false;
 
     for raw_line in text.lines() {
@@ -253,12 +269,18 @@ fn parse_github_remote_from_config(text: &str) -> ParsedConfigRemotes {
                 break;
             }
             fallback.get_or_insert(repo);
+        } else if remote_name == "origin" {
+            origin_unparsed = true;
+        } else {
+            other_unparsed = true;
         }
     }
 
     ParsedConfigRemotes {
         origin,
+        origin_unparsed,
         fallback,
+        other_unparsed,
         has_include,
     }
 }

@@ -216,7 +216,7 @@ fn walk_ancestors(pid: u32, processes: &std::collections::HashMap<u32, Process>)
     chain
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 fn walk_ancestors_with(pid: u32, mut lookup: impl FnMut(u32) -> Option<Process>) -> Vec<u32> {
     let mut chain = vec![pid];
     let mut current = pid;
