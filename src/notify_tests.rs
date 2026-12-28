@@ -38,6 +38,7 @@ fn trim_hook_payload_drops_bulky_fields_and_preserves_plugin_snapshots() {
     let mut hook = serde_json::json!({
         "session_id": "s1",
         "hook_event_name": "PostToolUse",
+        "approvals_reviewer": "auto_review",
         "cwd": "/work",
         "tool_name": "Read",
         "tool_input": {"content": huge},
@@ -51,6 +52,7 @@ fn trim_hook_payload_drops_bulky_fields_and_preserves_plugin_snapshots() {
     assert!(hook.get("tool_input").is_none());
     assert!(hook.get("tool_response").is_none());
     assert!(hook.get("extra_blob").is_none());
+    assert_eq!(hook["approvals_reviewer"], "auto_review");
     assert_eq!(hook["toolCall"], serde_json::json!({"name": "ask_user"}));
     assert_eq!(
         hook["background_tasks"],

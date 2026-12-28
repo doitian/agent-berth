@@ -107,7 +107,66 @@ fn ancestors_include_parent_process() {
         .unwrap();
     let parent = std::process::id();
     let chain = ancestors(child.id());
+    let table = Table::snapshot();
+    let table_chain = table.ancestors(child.id());
+    #[cfg(unix)]
+    let has_sleep = table.tree_contains_named(parent, "sleep", 0);
     let _ = child.kill();
     let _ = child.wait();
     assert!(chain.contains(&parent), "{chain:?} missing {parent}");
+    assert_eq!(chain, table_chain);
+    #[cfg(unix)]
+    assert!(has_sleep);
+}
+
+#[test]
+fn parses_linux_proc_stat_with_spaces_and_parentheses_in_comm() {
+    let (pid, proc_info) =
+        parse_proc_stat("1234 (Web Content (1)) S 567 567 567 0 -1 4194304").unwrap();
+    assert_eq!(pid, 1234);
+    assert_eq!(proc_info.parent, 567);
+    assert_eq!(proc_info.name, "Web Content (1)");
+
+    let (pid, proc_info) = parse_proc_stat("42 (node-MainThread) R 1 42 1 0 -1").unwrap();
+    assert_eq!(pid, 42);
+    assert_eq!(proc_info.parent, 1);
+    assert_eq!(proc_info.name, "node-MainThread");
+
+    assert!(parse_proc_stat("malformed").is_none());
+    assert!(parse_proc_stat("12 (unclosed S 1").is_none());
+}
+
+#[test]
+fn single_pid_ancestor_walk_stops_on_match_and_handles_cycles() {
+    let processes: std::collections::HashMap<u32, Process> = [
+        "100 90 agent-berth",
+        "90 80 /bin/sh",
+        "80 70 codex",
+        "70 1 init",
+    ]
+    .into_iter()
+    .filter_map(parse_process)
+    .collect();
+    let mut lookups = Vec::new();
+    let found = find_ancestor_from_parent(100, 90, &["codex"], |pid| {
+        lookups.push(pid);
+        processes.get(&pid).map(|p| Process {
+            parent: p.parent,
+            name: p.name.clone(),
+        })
+    });
+    assert_eq!(found, Some(80));
+    assert_eq!(lookups, vec![90, 80]);
+
+    let cyclic: std::collections::HashMap<u32, Process> = ["100 90 a", "90 80 b", "80 90 c"]
+        .into_iter()
+        .filter_map(parse_process)
+        .collect();
+    let found = find_ancestor_from_parent(100, 90, &["missing"], |pid| {
+        cyclic.get(&pid).map(|p| Process {
+            parent: p.parent,
+            name: p.name.clone(),
+        })
+    });
+    assert_eq!(found, None);
 }

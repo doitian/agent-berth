@@ -632,3 +632,39 @@ fn a_start_after_a_finished_turn_opens_a_new_one_even_without_output() {
     assert_eq!(turns.len(), 2);
     assert!(turns.iter().all(|turn| turn.complete));
 }
+
+#[test]
+fn render_tracks_multibyte_char_limit_across_many_entries() {
+    let entries: Vec<Entry> = (0..100)
+        .map(|i| Entry::Text {
+            text: format!("条目{i}：内容"),
+        })
+        .collect();
+    let limit = 120;
+    let rendered = render(&entries, limit);
+    assert!(rendered.chars().count() <= limit);
+    assert!(rendered.starts_with("Assistant: 条目0：内容\nAssistant: 条目1：内容"));
+}
+
+#[test]
+fn full_replaces_revised_pi_records_by_id_and_hashes_raw_bytes_without_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let pi_path = dir.path().join("pi.jsonl");
+    let draft = json!({"type":"message","id":"a1","message":{"role":"assistant","content":"Draft","stopReason":"stop"}});
+    let final_row = json!({"type":"message","id":"a1","message":{"role":"assistant","content":"Final","stopReason":"stop"}});
+    std::fs::write(&pi_path, format!("{draft}\n{final_row}\n")).unwrap();
+    assert_eq!(
+        rendered(&full(&source(&pi_path, "pi")).unwrap()),
+        "Assistant: Final"
+    );
+
+    let codex_log = log("codex").unwrap();
+    let raw = br#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]}}"#;
+    let row: Value = serde_json::from_slice(raw).unwrap();
+    let mut with_crlf = raw.to_vec();
+    with_crlf.extend_from_slice(b"\r\n");
+    assert_eq!(
+        record_key(codex_log, &row, raw),
+        record_key(codex_log, &row, &with_crlf)
+    );
+}

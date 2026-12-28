@@ -172,7 +172,8 @@ fn from_current_pane(ctx: &Context) -> Result<Identity> {
         .to_string();
     let sessions = db::query_stored(ctx)?;
     let panes = host::list_panes();
-    let chain = process::ancestors(std::process::id());
+    let processes = process::Table::default();
+    let chain = processes.ancestors(std::process::id());
     let pane_id = chain
         .iter()
         .find_map(|pid| panes.iter().find(|pane| pane.pid == *pid))
@@ -180,7 +181,7 @@ fn from_current_pane(ctx: &Context) -> Result<Identity> {
         .unwrap_or_else(|| {
             // No pane roots an ancestor: the environment's pane id, with a
             // stale inherited TMUX_PANE giving way to the hc terminal.
-            if in_pane(&sessions, &panes, env_pane.trim()).is_empty()
+            if in_pane_with_processes(&sessions, &panes, env_pane.trim(), &processes).is_empty()
                 && tmux_pane.is_some()
                 && let Some(hc) = hc_terminal
             {
@@ -190,7 +191,7 @@ fn from_current_pane(ctx: &Context) -> Result<Identity> {
             }
         });
     let noun = Host::of_id(pane_id.trim()).noun();
-    let mut showing = in_pane(&sessions, &panes, pane_id.trim());
+    let mut showing = in_pane_with_processes(&sessions, &panes, pane_id.trim(), &processes);
     match showing.len() {
         0 => bail!("no agent session is running in {noun} {pane_id}"),
         1 => Ok(showing.remove(0)),
@@ -202,10 +203,21 @@ fn from_current_pane(ctx: &Context) -> Result<Identity> {
 
 /// Sessions the pane shows now, newest first, as provider/id pairs.
 pub(crate) fn in_pane(sessions: &[ListedSession], panes: &[Pane], pane_id: &str) -> Vec<Identity> {
+    in_pane_with_processes(sessions, panes, pane_id, &process::Table::default())
+}
+
+fn in_pane_with_processes(
+    sessions: &[ListedSession],
+    panes: &[Pane],
+    pane_id: &str,
+    processes: &process::Table,
+) -> Vec<Identity> {
     let me = std::process::id();
     let mut showing: Vec<&ListedSession> = sessions
         .iter()
-        .filter(|session| showing_pane(session, panes, me).is_some_and(|pane| pane.id == pane_id))
+        .filter(|session| {
+            showing_pane(session, panes, me, processes).is_some_and(|pane| pane.id == pane_id)
+        })
         .collect();
     showing.sort_by_key(|a| std::cmp::Reverse(a.created_ms));
     showing

@@ -23,6 +23,7 @@ const HOOK_ALLOWED_KEYS: &[&str] = &[
     "subagentType",
     "subagent_type",
     "turn_id",
+    "approvals_reviewer",
     "pid",
     "delegator",
     "originator",

@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::SystemTime;
@@ -45,6 +45,9 @@ const HOOK_EVENTS: &[&str] = &[
     "SessionEnd",
 ];
 
+const AUTO_REVIEW_CHUNK_BYTES: usize = 64 * 1024;
+const AUTO_REVIEW_MAX_TAIL_BYTES: u64 = 64 * 1024 * 1024;
+
 pub struct Codex;
 
 impl Provider for Codex {
@@ -88,6 +91,7 @@ impl HookEvents for Codex {
                 .ok()
                 .as_deref(),
         );
+        enrich_auto_review(payload);
         if u32_field(payload, &["pid"])
             .filter(|&pid| pid != 0)
             .is_none()
@@ -106,6 +110,18 @@ fn enrich_originator(payload: &mut Value, originator: Option<&str>) {
             .filter(|value| !value.is_empty())
             .unwrap_or("codex-cli")
             .into();
+    }
+}
+
+fn enrich_auto_review(payload: &mut Value) {
+    if string_field(payload, &["hook_event_name", "hookEventName"]) != Some("PermissionRequest") {
+        return;
+    }
+    if string_field(payload, &["approvals_reviewer"]).is_some() {
+        return;
+    }
+    if uses_auto_review(payload) {
+        payload["approvals_reviewer"] = Value::String("auto_review".into());
     }
 }
 
@@ -240,11 +256,13 @@ fn apply_hook(sessions: &mut BTreeMap<String, AgentSession>, event: &Value) {
         "PreToolUse" => Some(AgentEventKind::ToolStart),
         "PostToolUse" => Some(AgentEventKind::ToolComplete),
         "SessionEnd" => Some(AgentEventKind::SessionEnd),
-        "PermissionRequest" => Some(if uses_auto_review(event) {
-            AgentEventKind::PermissionReview
-        } else {
-            AgentEventKind::PermissionRequest
-        }),
+        "PermissionRequest" => Some(
+            if string_field(event, &["approvals_reviewer"]) == Some("auto_review") {
+                AgentEventKind::PermissionReview
+            } else {
+                AgentEventKind::PermissionRequest
+            },
+        ),
         "Stop" | "Interrupt" => Some(AgentEventKind::Stop),
         "SubagentStop" => {
             if string_field(event, &["agent_id", "agentId"]).is_none() {
@@ -286,30 +304,129 @@ fn uses_auto_review(event: &Value) -> bool {
     ) else {
         return false;
     };
-    let Ok(file) = std::fs::File::open(path) else {
+    uses_auto_review_in_file(Path::new(path), turn_id, AUTO_REVIEW_MAX_TAIL_BYTES)
+}
+
+fn uses_auto_review_in_file(path: &Path, turn_id: &str, max_tail_bytes: u64) -> bool {
+    // Check before opening so a pipe, FIFO, or device cannot block the hook.
+    let Ok(meta) = std::fs::metadata(path) else {
         return false;
     };
+    if !meta.is_file() {
+        return false;
+    }
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let Ok(meta) = file.metadata() else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
     // PermissionRequest also fires for automatic reviews. The hook omits the
     // reviewer, but Codex records it in the active turn's transcript context.
-    let mut auto_review = false;
-    for line in BufReader::new(file).lines().map_while(Result::ok) {
-        if !line.contains("\"turn_context\"") {
-            continue;
+    // Scan backwards from the tail in bounded chunks so large rollout logs are
+    // never read from byte 0; multi-chunk lines are queued as chunks and joined
+    // once at their opening newline to stay linear in bytes scanned.
+    let len = meta.len();
+    let floor = len.saturating_sub(max_tail_bytes);
+    let mut pos = len;
+    let mut partial_chunks: Vec<Vec<u8>> = Vec::new();
+    while pos > floor {
+        let start = pos
+            .saturating_sub(AUTO_REVIEW_CHUNK_BYTES as u64)
+            .max(floor);
+        let to_read = (pos - start) as usize;
+        if file.seek(SeekFrom::Start(start)).is_err() {
+            return false;
         }
-        let Ok(row) = serde_json::from_str::<Value>(&line) else {
-            continue;
+        let mut buf = vec![0u8; to_read];
+        let mut read_len = 0;
+        while read_len < to_read {
+            match file.read(&mut buf[read_len..]) {
+                Ok(0) => break,
+                Ok(n) => read_len += n,
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => return false,
+            }
+        }
+        buf.truncate(read_len);
+
+        let Some(last_nl) = buf.iter().rposition(|&b| b == b'\n') else {
+            if start > 0 {
+                partial_chunks.push(buf);
+                pos = start;
+                continue;
+            }
+            if let Some(decision) = check_reassembled_line(&buf, &mut partial_chunks, turn_id) {
+                return decision;
+            }
+            break;
         };
-        if row.get("type").and_then(Value::as_str) != Some("turn_context") {
-            continue;
+
+        if let Some(decision) =
+            check_reassembled_line(&buf[last_nl + 1..], &mut partial_chunks, turn_id)
+        {
+            return decision;
         }
-        let Some(context) = row.get("payload") else {
-            continue;
-        };
-        if string_field(context, &["turn_id"]) == Some(turn_id) {
-            auto_review = string_field(context, &["approvals_reviewer"]) == Some("auto_review");
+
+        if start > 0 {
+            let first_nl = buf.iter().position(|&b| b == b'\n').unwrap();
+            if first_nl < last_nl {
+                for raw_line in buf[first_nl + 1..last_nl].rsplit(|&b| b == b'\n') {
+                    if let Some(decision) = check_turn_context_line(raw_line, turn_id) {
+                        return decision;
+                    }
+                }
+            }
+            partial_chunks.push(buf[..first_nl].to_vec());
+        } else {
+            for raw_line in buf[..last_nl].rsplit(|&b| b == b'\n') {
+                if let Some(decision) = check_turn_context_line(raw_line, turn_id) {
+                    return decision;
+                }
+            }
         }
+        pos = start;
     }
-    auto_review
+    false
+}
+
+fn check_reassembled_line(
+    prefix: &[u8],
+    partial_chunks: &mut Vec<Vec<u8>>,
+    turn_id: &str,
+) -> Option<bool> {
+    if partial_chunks.is_empty() {
+        return check_turn_context_line(prefix, turn_id);
+    }
+    let total = prefix.len() + partial_chunks.iter().map(Vec::len).sum::<usize>();
+    let mut line = Vec::with_capacity(total);
+    line.extend_from_slice(prefix);
+    for chunk in partial_chunks.drain(..).rev() {
+        line.extend_from_slice(&chunk);
+    }
+    check_turn_context_line(&line, turn_id)
+}
+
+fn check_turn_context_line(raw_line: &[u8], turn_id: &str) -> Option<bool> {
+    if raw_line.is_empty() {
+        return None;
+    }
+    let line = std::str::from_utf8(raw_line).ok()?;
+    if !line.contains("\"turn_context\"") {
+        return None;
+    }
+    let row = serde_json::from_str::<Value>(line).ok()?;
+    if row.get("type").and_then(Value::as_str) != Some("turn_context") {
+        return None;
+    }
+    let context = row.get("payload")?;
+    if string_field(context, &["turn_id"]) == Some(turn_id) {
+        return Some(string_field(context, &["approvals_reviewer"]) == Some("auto_review"));
+    }
+    None
 }
 
 fn source_for(event: &Value, existing: Option<&AgentSession>) -> Source {

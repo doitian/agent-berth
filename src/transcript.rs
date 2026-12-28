@@ -314,33 +314,49 @@ pub(crate) fn render_styled<'a>(
     pending: &[&Entry],
 ) -> String {
     let mut output = String::new();
+    let mut char_count = 0usize;
     for entry in entries {
+        if limit.saturating_sub(char_count) <= 4 {
+            break;
+        }
         let tools = shown_tools(style.tools, entry, pending);
         match entry {
-            Entry::Prompt { text } => append(&mut output, "You", text, limit),
-            Entry::Context { text } if style.context => append(&mut output, "You", text, limit),
-            Entry::Context { .. } => {}
-            Entry::Text { text } => append(&mut output, "Assistant", text, limit),
-            Entry::Thinking { text } if style.details => {
-                append(&mut output, "Thinking", text, limit)
+            Entry::Prompt { text } => append(&mut output, &mut char_count, "You", text, limit),
+            Entry::Context { text } if style.context => {
+                append(&mut output, &mut char_count, "You", text, limit)
             }
-            Entry::Thinking { .. } if style.clue => append(&mut output, "Thinking", "…", limit),
+            Entry::Context { .. } => {}
+            Entry::Text { text } => append(&mut output, &mut char_count, "Assistant", text, limit),
+            Entry::Thinking { text } if style.details => {
+                append(&mut output, &mut char_count, "Thinking", text, limit)
+            }
+            Entry::Thinking { .. } if style.clue => {
+                append(&mut output, &mut char_count, "Thinking", "…", limit)
+            }
             Entry::Thinking { .. } => {}
             Entry::ToolCall { name, input } => match tools {
                 Tools::Full => {
-                    append(&mut output, "Tool", name, limit);
-                    append(&mut output, "Input", input, limit);
+                    append(&mut output, &mut char_count, "Tool", name, limit);
+                    append(&mut output, &mut char_count, "Input", input, limit);
                 }
                 Tools::Brief => {
                     let call = format!("{name} {}", brief_input(input));
-                    append(&mut output, "Tool", call.trim_end(), limit);
+                    append(&mut output, &mut char_count, "Tool", call.trim_end(), limit);
                 }
-                Tools::None if style.clue => append(&mut output, "Tool", name, limit),
+                Tools::None if style.clue => {
+                    append(&mut output, &mut char_count, "Tool", name, limit)
+                }
                 Tools::None => {}
             },
             Entry::ToolResult { text } => match tools {
-                Tools::Full => append(&mut output, "Result", text, limit),
-                Tools::Brief => append(&mut output, "Result", &brief_result(text), limit),
+                Tools::Full => append(&mut output, &mut char_count, "Result", text, limit),
+                Tools::Brief => append(
+                    &mut output,
+                    &mut char_count,
+                    "Result",
+                    &brief_result(text),
+                    limit,
+                ),
                 Tools::None => {}
             },
         }
@@ -511,7 +527,7 @@ impl Reader {
         let Some(entries) = parse_entries(log, &row) else {
             return;
         };
-        let key = record_key(log, &row);
+        let key = record_key(log, &row, &self.pending);
         if let Some((_, existing)) = self.entries.iter_mut().find(|(id, _)| *id == key) {
             *existing = entries;
         } else {
@@ -553,11 +569,17 @@ impl Reader {
 /// message. Records without an ID are keyed by their content: Codex event_msg
 /// mirrors are ignored by the parser, and timestamped response rows identify
 /// distinct messages even when their text happens to be identical.
-fn record_key(log: &dyn TranscriptLog, row: &Value) -> u64 {
+fn record_key(log: &dyn TranscriptLog, row: &Value, raw: &[u8]) -> u64 {
     let mut hash = DefaultHasher::new();
     match log.record_id(row) {
-        Some(id) => id.hash(&mut hash),
-        None => row.to_string().hash(&mut hash),
+        Some(id) => {
+            0u8.hash(&mut hash);
+            id.hash(&mut hash);
+        }
+        None => {
+            1u8.hash(&mut hash);
+            raw.trim_ascii().hash(&mut hash);
+        }
     }
     hash.finish()
 }
@@ -587,7 +609,7 @@ pub(crate) fn full(source: &Source) -> Result<Conversation> {
         let Some(record) = log.parse(&row) else {
             return;
         };
-        let key = record_key(log, &row);
+        let key = record_key(log, &row, line);
         if records.insert(key, record).is_none() {
             order.push(key);
         }
@@ -819,23 +841,30 @@ pub(crate) fn said(text: String) -> Entry {
     Entry::Text { text }
 }
 
-fn append(output: &mut String, label: &str, text: &str, limit: usize) {
+fn append(output: &mut String, char_count: &mut usize, label: &str, text: &str, limit: usize) {
     // Plain text only: no transcript-controlled terminal escapes or C1 controls.
-    let remaining = limit.saturating_sub(output.chars().count());
+    let remaining = limit.saturating_sub(*char_count);
+    let label_chars = label.chars().count();
     if remaining <= label.len() + 4 || text.is_empty() {
         return;
     }
     if !output.is_empty() {
         output.push('\n');
+        *char_count += 1;
     }
     output.push_str(label);
     output.push_str(": ");
+    *char_count += label_chars + 2;
     let mut chars = text
         .chars()
         .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'));
-    output.extend(chars.by_ref().take(remaining - label.len() - 4));
+    for ch in chars.by_ref().take(remaining - label.len() - 4) {
+        output.push(ch);
+        *char_count += 1;
+    }
     if chars.next().is_some() {
         output.push('…');
+        *char_count += 1;
     }
 }
 

@@ -112,8 +112,13 @@ impl Hub for Tmux {
 /// Pane a live session runs in. Desktop sessions are not in tmux,
 /// and a session whose process ended no longer runs in any pane, even one
 /// where another session of the same agent now runs.
-pub(crate) fn running_pane(session: &ListedSession, panes: &[Pane], me: u32) -> Option<Pane> {
-    live_session_pane(session, panes, me).map(|resolved| resolved.pane.clone())
+pub(crate) fn running_pane(
+    session: &ListedSession,
+    panes: &[Pane],
+    me: u32,
+    processes: &process::Table,
+) -> Option<Pane> {
+    live_session_pane(session, panes, me, processes).map(|resolved| resolved.pane.clone())
 }
 
 /// Pane currently showing the session: it runs there, or is the front tab of
@@ -122,8 +127,9 @@ pub(crate) fn showing_pane<'a>(
     session: &ListedSession,
     panes: &'a [Pane],
     me: u32,
+    processes: &process::Table,
 ) -> Option<&'a Pane> {
-    live_session_pane(session, panes, me)
+    live_session_pane(session, panes, me, processes)
         .filter(|resolved| resolved.own_content)
         .map(|resolved| resolved.pane)
 }
@@ -132,12 +138,13 @@ fn live_session_pane<'a>(
     session: &ListedSession,
     panes: &'a [Pane],
     me: u32,
+    processes: &process::Table,
 ) -> Option<SessionPane<'a>> {
     let alive = |pid: Option<u32>| pid.is_some_and(process::pid_alive);
     if !alive(session.pid) && !alive(session.pane_pid) {
         return None;
     }
-    resolve_session_pane(panes, session, me, &process::Table::default())
+    resolve_session_pane(panes, session, me, processes)
 }
 
 /// The innermost pane whose root process is in the chain: with nested hosts
