@@ -18,6 +18,7 @@ use crate::store::{Change, SESSION_RETENTION, Store, now_ms};
 const COALESCE: Duration = Duration::from_millis(100);
 const RECONCILE_GRACE: Duration = Duration::from_secs(2);
 const CLAUDE_RETRY_BASE: Duration = Duration::from_secs(3);
+const CLAUDE_QUERY_RETRY_COOLDOWN: Duration = Duration::from_secs(10);
 const MAX_CLAUDE_RETRIES: u8 = 3;
 pub(crate) const PRUNE_INTERVAL: Duration = Duration::from_secs(60 * 60);
 
@@ -43,7 +44,52 @@ impl WatchFallback {
 enum WatchMsg {
     Event(::notify::Result<Event>),
     Reconcile(String),
+    QueryRetryClaude,
     Stop,
+}
+
+#[derive(Default, Clone, Copy)]
+struct PendingReconcile {
+    codex: Option<Instant>,
+    claude: Option<Instant>,
+}
+
+impl PendingReconcile {
+    fn schedule(&mut self, provider: &str, now: Instant) {
+        // Keep the earliest pending deadline per provider so steady hook
+        // traffic from any session cannot postpone reconciliation indefinitely.
+        match provider {
+            "codex" => {
+                self.codex.get_or_insert(now + RECONCILE_GRACE);
+            }
+            "claude" => {
+                self.claude.get_or_insert(now + RECONCILE_GRACE);
+            }
+            _ => {}
+        }
+    }
+
+    fn earliest(&self) -> Option<Instant> {
+        match (self.codex, self.claude) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+    }
+
+    fn take_due(&mut self, now: Instant) -> Dirty {
+        let mut due = Dirty::default();
+        if self.codex.is_some_and(|at| now >= at) {
+            self.codex = None;
+            due.codex = true;
+        }
+        if self.claude.is_some_and(|at| now >= at) {
+            self.claude = None;
+            due.claude = true;
+        }
+        due
+    }
 }
 
 pub struct PreparedWatcher {
@@ -75,16 +121,18 @@ impl PreparedWatcher {
         } = self;
 
         let thread = thread::spawn(move || {
-            let mut pending_reconcile: Option<(Instant, Dirty)> = None;
+            let mut pending_reconcile = PendingReconcile::default();
             let mut claude_retry: Option<(Instant, u8)> = None;
+            let mut last_claude_attempt: Option<Instant> = None;
             if fallback.claude_retry.load(Ordering::Relaxed) {
+                last_claude_attempt = Some(Instant::now());
                 claude_retry = Some((Instant::now() + CLAUDE_RETRY_BASE, 0));
             }
 
             loop {
-                let next_deadline = match (pending_reconcile, claude_retry) {
-                    (Some((a, _)), Some((b, _))) => Some(a.min(b)),
-                    (Some((a, _)), None) => Some(a),
+                let next_deadline = match (pending_reconcile.earliest(), claude_retry) {
+                    (Some(a), Some((b, _))) => Some(a.min(b)),
+                    (Some(a), None) => Some(a),
                     (None, Some((b, _))) => Some(b),
                     (None, None) => None,
                 };
@@ -111,12 +159,16 @@ impl PreparedWatcher {
                 }
 
                 let mut fs_dirty = Dirty::default();
+                let mut query_retry_claude = false;
                 if let Some(msg) = msg {
                     match msg {
                         WatchMsg::Stop => break,
                         WatchMsg::Reconcile(provider) => {
-                            targets.reconcile_watches(&mut watcher, &fallback);
-                            schedule_provider_reconcile(&mut pending_reconcile, &provider);
+                            fs_dirty.merge(targets.reconcile_watches(&mut watcher, &fallback));
+                            pending_reconcile.schedule(&provider, Instant::now());
+                        }
+                        WatchMsg::QueryRetryClaude => {
+                            query_retry_claude = true;
                         }
                         WatchMsg::Event(event) => {
                             fs_dirty.merge(process_msg(
@@ -142,8 +194,11 @@ impl PreparedWatcher {
                                 return;
                             }
                             Ok(WatchMsg::Reconcile(provider)) => {
-                                targets.reconcile_watches(&mut watcher, &fallback);
-                                schedule_provider_reconcile(&mut pending_reconcile, &provider);
+                                fs_dirty.merge(targets.reconcile_watches(&mut watcher, &fallback));
+                                pending_reconcile.schedule(&provider, Instant::now());
+                            }
+                            Ok(WatchMsg::QueryRetryClaude) => {
+                                query_retry_claude = true;
                             }
                             Ok(WatchMsg::Event(event)) => {
                                 fs_dirty.merge(process_msg(
@@ -170,26 +225,25 @@ impl PreparedWatcher {
                         &fallback,
                     );
                     if fs_dirty.claude {
+                        last_claude_attempt = Some(Instant::now());
                         update_claude_retry(&mut claude_retry, &fallback, failed_claude);
+                        query_retry_claude = false;
                     }
                 }
 
                 let now = Instant::now();
-                if let Some((deadline, due)) = pending_reconcile
-                    && now >= deadline
-                {
-                    pending_reconcile = None;
-                    if due.codex {
-                        run_codex_discover(&ctx, &state, &db, &shutdown, &last_prune);
-                    }
-                    if due.claude {
-                        run_claude_archive_reconcile(&ctx, &state, &db, &shutdown, &last_prune);
-                    }
+                let due = pending_reconcile.take_due(now);
+                if due.codex {
+                    run_codex_discover(&ctx, &state, &db, &shutdown, &last_prune);
+                }
+                if due.claude {
+                    run_claude_archive_reconcile(&ctx, &state, &db, &shutdown, &last_prune);
                 }
                 if let Some((deadline, attempt)) = claude_retry
                     && now >= deadline
                 {
                     claude_retry = None;
+                    last_claude_attempt = Some(Instant::now());
                     let snapshot = providers::claude::fetch_discovery(&ctx, true);
                     let failed = snapshot.agents_failed();
                     apply_claude_snapshot(&ctx, &snapshot, &state, &db, &shutdown, &last_prune);
@@ -205,6 +259,17 @@ impl PreparedWatcher {
                     } else {
                         fallback.claude_retry.store(false, Ordering::Relaxed);
                     }
+                } else if query_retry_claude
+                    && fallback.claude_retry.load(Ordering::Relaxed)
+                    && claude_retry.is_none()
+                    && last_claude_attempt
+                        .is_none_or(|at| at.elapsed() >= CLAUDE_QUERY_RETRY_COOLDOWN)
+                {
+                    last_claude_attempt = Some(Instant::now());
+                    let snapshot = providers::claude::fetch_discovery(&ctx, true);
+                    let failed = snapshot.agents_failed();
+                    apply_claude_snapshot(&ctx, &snapshot, &state, &db, &shutdown, &last_prune);
+                    fallback.claude_retry.store(failed, Ordering::Relaxed);
                 }
             }
         });
@@ -214,16 +279,6 @@ impl PreparedWatcher {
             thread: Some(thread),
         }
     }
-}
-
-fn schedule_provider_reconcile(pending: &mut Option<(Instant, Dirty)>, provider: &str) {
-    let mut dirty = pending.map(|(_, d)| d).unwrap_or_default();
-    match provider {
-        "codex" => dirty.codex = true,
-        "claude" => dirty.claude = true,
-        _ => return,
-    }
-    *pending = Some((Instant::now() + RECONCILE_GRACE, dirty));
 }
 
 fn update_claude_retry(
@@ -250,6 +305,10 @@ impl WatcherNotifier {
         if matches!(provider, "codex" | "claude") {
             let _ = self.tx.send(WatchMsg::Reconcile(provider.to_string()));
         }
+    }
+
+    pub fn trigger_claude_retry(&self) {
+        let _ = self.tx.send(WatchMsg::QueryRetryClaude);
     }
 }
 
@@ -417,17 +476,18 @@ impl WatchTargets {
         }
     }
 
+    /// Returns `(ok, newly_attached)`.
     fn watch_dir(
         &mut self,
         watcher: &mut RecommendedWatcher,
         path: &Path,
         mode: RecursiveMode,
-    ) -> bool {
+    ) -> (bool, bool) {
         let Some(id) = dir_id(path) else {
-            return false;
+            return (false, false);
         };
         if self.watched.get(path) == Some(&id) {
-            return true;
+            return (true, false);
         }
         if self.watched.remove(path).is_some() {
             let _ = watcher.unwatch(path);
@@ -435,9 +495,9 @@ impl WatchTargets {
         match watcher.watch(path, mode) {
             Ok(()) => {
                 self.watched.insert(path.to_path_buf(), id);
-                true
+                (true, true)
             }
-            Err(_) => false,
+            Err(_) => (false, false),
         }
     }
 
@@ -481,21 +541,38 @@ impl WatchTargets {
         }
     }
 
-    fn reconcile_watches(&mut self, watcher: &mut RecommendedWatcher, fallback: &WatchFallback) {
+    /// Re-attaches any missing or replaced watches and returns a [`Dirty`] set
+    /// for providers that gained a watch or transitioned out of fallback, so
+    /// files written while unwatched are discovered immediately.
+    fn reconcile_watches(
+        &mut self,
+        watcher: &mut RecommendedWatcher,
+        fallback: &WatchFallback,
+    ) -> Dirty {
         self.prune_dead_watches(watcher);
+
+        let was_claude_fallback = fallback.claude.load(Ordering::Relaxed);
+        let was_codex_fallback = fallback.codex.load(Ordering::Relaxed);
+        let was_dsh_fallback = fallback.dsh.load(Ordering::Relaxed);
 
         self.claude_root.refresh();
         let claude_root = self.claude_root.raw.clone();
-        let mut claude_ok = self.watch_dir(watcher, &claude_root, RecursiveMode::NonRecursive);
+        let (mut claude_ok, mut claude_attached) =
+            self.watch_dir(watcher, &claude_root, RecursiveMode::NonRecursive);
         let claude_sessions = self.claude_sessions.raw.clone();
         if claude_sessions.is_dir() {
             self.claude_sessions.refresh();
-            claude_ok &= self.watch_dir(watcher, &claude_sessions, RecursiveMode::NonRecursive);
+            let (ok, attached) =
+                self.watch_dir(watcher, &claude_sessions, RecursiveMode::NonRecursive);
+            claude_ok &= ok;
+            claude_attached |= attached;
         }
         let claude_jobs = self.claude_jobs.raw.clone();
         if claude_jobs.is_dir() {
             self.claude_jobs.refresh();
-            claude_ok &= self.watch_dir(watcher, &claude_jobs, RecursiveMode::Recursive);
+            let (ok, attached) = self.watch_dir(watcher, &claude_jobs, RecursiveMode::Recursive);
+            claude_ok &= ok;
+            claude_attached |= attached;
         }
         let desktop_dirs: Vec<PathBuf> = self
             .claude_desktop_dirs
@@ -507,7 +584,9 @@ impl WatchTargets {
             .collect();
         for dir in desktop_dirs {
             if dir.is_dir() {
-                claude_ok &= self.watch_dir(watcher, &dir, RecursiveMode::Recursive);
+                let (ok, attached) = self.watch_dir(watcher, &dir, RecursiveMode::Recursive);
+                claude_ok &= ok;
+                claude_attached |= attached;
             } else if let Some(parent) = dir.parent()
                 && parent.is_dir()
             {
@@ -519,29 +598,44 @@ impl WatchTargets {
         self.codex_root.refresh();
         self.codex_index.refresh();
         let codex_root = self.codex_root.raw.clone();
-        let mut codex_ok = self.watch_dir(watcher, &codex_root, RecursiveMode::NonRecursive);
+        let (mut codex_ok, mut codex_attached) =
+            self.watch_dir(watcher, &codex_root, RecursiveMode::NonRecursive);
         let codex_archived = self.codex_archived.raw.clone();
         if codex_archived.is_dir() {
             self.codex_archived.refresh();
-            codex_ok &= self.watch_dir(watcher, &codex_archived, RecursiveMode::Recursive);
+            let (ok, attached) = self.watch_dir(watcher, &codex_archived, RecursiveMode::Recursive);
+            codex_ok &= ok;
+            codex_attached |= attached;
         }
         let codex_sessions = self.codex_sessions.raw.clone();
         if codex_sessions.is_dir() {
             self.codex_sessions.refresh();
-            codex_ok &= self.watch_dir(watcher, &codex_sessions, RecursiveMode::Recursive);
+            let (ok, attached) = self.watch_dir(watcher, &codex_sessions, RecursiveMode::Recursive);
+            codex_ok &= ok;
+            codex_attached |= attached;
         }
         fallback.codex.store(!codex_ok, Ordering::Relaxed);
 
         self.dsh_root.refresh();
         let dsh_root = self.dsh_root.raw.clone();
-        let mut dsh_ok = self.watch_dir(watcher, &dsh_root, RecursiveMode::NonRecursive);
+        let (mut dsh_ok, mut dsh_attached) =
+            self.watch_dir(watcher, &dsh_root, RecursiveMode::NonRecursive);
         let dsh_storages = self.dsh_storages.raw.clone();
         if dsh_storages.is_dir() {
             self.dsh_storages.refresh();
             self.dsh_workspace.refresh();
-            dsh_ok &= self.watch_dir(watcher, &dsh_storages, RecursiveMode::NonRecursive);
+            let (ok, attached) =
+                self.watch_dir(watcher, &dsh_storages, RecursiveMode::NonRecursive);
+            dsh_ok &= ok;
+            dsh_attached |= attached;
         }
         fallback.dsh.store(!dsh_ok, Ordering::Relaxed);
+
+        Dirty {
+            claude: claude_attached || (was_claude_fallback && claude_ok),
+            codex: codex_attached || (was_codex_fallback && codex_ok),
+            dsh: dsh_attached || (was_dsh_fallback && dsh_ok),
+        }
     }
 
     fn is_claude_job_state(&self, path: &Path) -> bool {
@@ -629,7 +723,7 @@ pub fn prepare(
     };
 
     let mut targets = WatchTargets::new(&ctx);
-    targets.reconcile_watches(&mut watcher, &fallback);
+    let _ = targets.reconcile_watches(&mut watcher, &fallback);
 
     (
         Some(PreparedWatcher {
@@ -655,12 +749,13 @@ fn process_msg(
     match event {
         Ok(event) => {
             targets.invalidate_removed(watcher, &event);
-            targets.reconcile_watches(watcher, fallback);
-            targets.classify(&event)
+            let mut dirty = targets.reconcile_watches(watcher, fallback);
+            dirty.merge(targets.classify(&event));
+            dirty
         }
         Err(err) => {
             log(format_args!("watcher error: {err}"));
-            targets.reconcile_watches(watcher, fallback);
+            let _ = targets.reconcile_watches(watcher, fallback);
             Dirty::all()
         }
     }
@@ -698,6 +793,7 @@ fn apply_dirty(
 pub fn refresh_for_query(
     ctx: &AppContext,
     fallback: &WatchFallback,
+    notifier: Option<&WatcherNotifier>,
     state: &Mutex<Store>,
     db: &Database,
     shutdown: &AtomicBool,
@@ -720,14 +816,19 @@ pub fn refresh_for_query(
         // still-open file descriptors where macOS FSEvents defers events.
         persist_discovered(db, &mut store, "codex", last_prune);
     }
-    let need_claude =
-        fallback.claude.load(Ordering::Relaxed) || fallback.claude_retry.load(Ordering::Relaxed);
-    if need_claude {
-        let retry = fallback.claude_retry.load(Ordering::Relaxed);
-        let snapshot = providers::claude::fetch_discovery(ctx, retry);
-        let failed = snapshot.agents_failed();
+    if fallback.claude.load(Ordering::Relaxed) {
+        // Non-blocking stale-while-revalidate + cooldown in list_agents_cached.
+        let snapshot = providers::claude::fetch_discovery(ctx, false);
         apply_claude_snapshot(ctx, &snapshot, state, db, shutdown, last_prune);
-        fallback.claude_retry.store(failed, Ordering::Relaxed);
+    } else if fallback.claude_retry.load(Ordering::Relaxed) {
+        // Retry asynchronously on the watcher thread (rate-limited by
+        // CLAUDE_QUERY_RETRY_COOLDOWN) so List*/Stats requests never block.
+        if let Some(notifier) = notifier {
+            notifier.trigger_claude_retry();
+        } else {
+            let snapshot = providers::claude::fetch_discovery(ctx, false);
+            apply_claude_snapshot(ctx, &snapshot, state, db, shutdown, last_prune);
+        }
     }
 }
 
@@ -925,13 +1026,43 @@ mod tests {
 
         // Removing the provider root enables fallback until it returns.
         std::fs::remove_dir_all(&ctx.codex_home).unwrap();
-        targets.reconcile_watches(&mut watcher, &fallback);
+        let dirty = targets.reconcile_watches(&mut watcher, &fallback);
         assert!(fallback.codex.load(Ordering::Relaxed));
         assert!(!targets.watched.contains_key(&ctx.codex_home));
+        assert!(!dirty.codex);
 
         std::fs::create_dir_all(&ctx.codex_home).unwrap();
-        targets.reconcile_watches(&mut watcher, &fallback);
+        let dirty = targets.reconcile_watches(&mut watcher, &fallback);
         assert!(!fallback.codex.load(Ordering::Relaxed));
         assert!(targets.watched.contains_key(&ctx.codex_home));
+        assert!(dirty.codex);
+
+        // No new watches attached on a steady-state reconcile.
+        assert_eq!(
+            targets.reconcile_watches(&mut watcher, &fallback),
+            Dirty::default()
+        );
+    }
+
+    #[test]
+    fn pending_reconcile_keeps_earliest_deadline_per_provider() {
+        let mut pending = PendingReconcile::default();
+        let t0 = Instant::now();
+        pending.schedule("codex", t0);
+        let first_codex = pending.codex.unwrap();
+
+        // Subsequent hooks from either provider must not push back codex's deadline.
+        let t1 = t0 + Duration::from_secs(1);
+        pending.schedule("codex", t1);
+        pending.schedule("claude", t1);
+        assert_eq!(pending.codex, Some(first_codex));
+        assert_eq!(pending.claude, Some(t1 + RECONCILE_GRACE));
+        assert_eq!(pending.earliest(), Some(first_codex));
+
+        // Codex fires at its original deadline while Claude keeps its own.
+        let due = pending.take_due(first_codex);
+        assert!(due.codex && !due.claude);
+        assert!(pending.codex.is_none());
+        assert_eq!(pending.claude, Some(t1 + RECONCILE_GRACE));
     }
 }

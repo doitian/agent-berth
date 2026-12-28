@@ -52,8 +52,22 @@ fn main() {
             std::thread::sleep(Duration::from_secs(1));
         }
     } else if name == "claude" && args == ["agents", "--json"] {
+        if let Ok(counter) = env::var("FIXTURE_CLAUDE_COUNT_FILE")
+            && let Ok(mut file) = fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(counter)
+        {
+            let _ = writeln!(file, "1");
+        }
         if let Ok(marker) = env::var("FIXTURE_CLAUDE_STARTED_FILE") {
             let _ = fs::write(marker, "started");
+        }
+        if let Ok(always_fail) = env::var("FIXTURE_CLAUDE_ALWAYS_FAIL_DELAY_MS")
+            && let Ok(ms) = always_fail.trim().parse::<u64>()
+        {
+            std::thread::sleep(Duration::from_millis(ms));
+            std::process::exit(1);
         }
         if let Ok(delay_file) = env::var("FIXTURE_CLAUDE_DELAY_ONCE_FILE")
             && let Ok(text) = fs::read_to_string(&delay_file)

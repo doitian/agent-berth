@@ -3404,6 +3404,136 @@ fn codex_desktop_hook_without_rollout_is_reconciled_automatically() {
     }
 }
 
+#[test]
+fn codex_desktop_hook_reconciles_under_continuous_hook_traffic() {
+    let mut sandbox = Sandbox::new();
+    sandbox.start();
+    sandbox.notify(
+        "codex",
+        json!({
+            "session_id": "ghost-under-traffic",
+            "hook_event_name": "UserPromptSubmit",
+            "originator": "Codex Desktop",
+            "cwd": sandbox.project(),
+        }),
+    );
+    assert_eq!(sandbox.sessions(false).len(), 1);
+
+    // Continuous hook traffic from Claude and Codex must not postpone Codex's
+    // earliest reconciliation deadline.
+    let deadline = Instant::now() + Duration::from_secs(6);
+    loop {
+        sandbox.hook("claude", "busy-cli", "PreToolUse", Some(std::process::id()));
+        sandbox.hook("codex", "real-cli", "PreToolUse", Some(std::process::id()));
+        let sessions = sandbox.sessions(false);
+        if !sessions
+            .iter()
+            .any(|s| s["session_id"] == "ghost-under-traffic")
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "codex desktop session stayed listed under steady hook traffic: {sessions:?}"
+        );
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+#[test]
+fn list_requests_stay_fast_while_claude_agents_keeps_failing() {
+    let mut sandbox = Sandbox::new();
+    let count_file = sandbox.root.path().join("claude-count");
+    sandbox
+        .env
+        .insert("FIXTURE_CLAUDE_ALWAYS_FAIL_DELAY_MS".into(), "600".into());
+    sandbox.env.insert(
+        "FIXTURE_CLAUDE_COUNT_FILE".into(),
+        count_file.clone().into(),
+    );
+
+    sandbox.start();
+    let calls_before = fs::read_to_string(&count_file)
+        .unwrap_or_default()
+        .lines()
+        .count();
+    assert!(calls_before >= 1);
+
+    // Five consecutive list requests must return immediately without blocking
+    // on the 600ms failing `claude agents --json` subprocess or spawning 5 runs.
+    let start = Instant::now();
+    for _ in 0..5 {
+        let _ = sandbox.sessions(false);
+    }
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(500),
+        "5 list requests took {elapsed:?} while claude kept failing"
+    );
+    let calls_after = fs::read_to_string(&count_file)
+        .unwrap_or_default()
+        .lines()
+        .count();
+    assert!(
+        calls_after <= calls_before + 1,
+        "list requests spawned claude repeatedly: before={calls_before}, after={calls_after}"
+    );
+}
+
+#[test]
+fn reattaching_newly_created_provider_root_runs_discovery() {
+    let mut sandbox = Sandbox::new();
+    let agents_file = sandbox.root.path().join("claude-agents.json");
+    fs::write(&agents_file, "[]").unwrap();
+    sandbox.env.insert(
+        "FIXTURE_CLAUDE_AGENTS_FILE".into(),
+        agents_file.clone().into(),
+    );
+    // Start with no Claude config dir so Claude begins in fallback mode.
+    fs::remove_dir_all(sandbox.root.path().join("claude")).unwrap();
+    sandbox.start();
+    assert!(sandbox.sessions(false).is_empty());
+
+    // Create the Claude config dir with a session after startup, then send an
+    // unrelated Codex hook so `reconcile_watches` attaches the new Claude root.
+    let sessions_dir = sandbox.root.path().join("claude/sessions");
+    fs::create_dir_all(&sessions_dir).unwrap();
+    fs::write(sessions_dir.join("1.json"), "{}").unwrap();
+    fs::write(
+        &agents_file,
+        json!([{
+            "sessionId": "late-claude-root",
+            "kind": "background",
+            "status": "busy",
+            "cwd": sandbox.project(),
+        }])
+        .to_string(),
+    )
+    .unwrap();
+    sandbox.hook(
+        "codex",
+        "other",
+        "UserPromptSubmit",
+        Some(std::process::id()),
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let sessions = sandbox.sessions(false);
+        if sessions
+            .iter()
+            .any(|s| s["provider"] == "claude" && s["session_id"] == "late-claude-root")
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "newly created claude root was not discovered after re-attach: {sessions:?}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn server_clean_sigterm_shutdown_persists_heartbeat_and_removes_socket() {

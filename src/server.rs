@@ -196,7 +196,7 @@ fn handle(
             Request::List { .. } | Request::ListAll | Request::ListStored | Request::Stats
         );
         if lists {
-            watcher::refresh_for_query(ctx, fallback, state, db, shutdown, last_prune);
+            watcher::refresh_for_query(ctx, fallback, notifier, state, db, shutdown, last_prune);
         }
         let response = dispatch(
             request,

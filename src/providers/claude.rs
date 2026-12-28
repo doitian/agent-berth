@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Mutex, OnceLock, mpsc};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result};
 use serde_json::{Value, json};
@@ -370,12 +370,15 @@ pub fn drop_archived(
     sessions.len() != before
 }
 
+const CLAUDE_RETRY_COOLDOWN: Duration = Duration::from_secs(10);
+
 #[derive(Default)]
 struct AgentsCache {
     rows: Option<Vec<Value>>,
     fetched_ms: u64,
     signature: Option<u64>,
     last_failed: bool,
+    last_attempt: Option<Instant>,
     refreshing: bool,
 }
 
@@ -385,6 +388,7 @@ impl AgentsCache {
     }
 
     fn record(&mut self, fetched: &AgentsFetch, signature: Option<u64>) {
+        self.last_attempt = Some(Instant::now());
         match fetched {
             AgentsFetch::Ok(rows, fetched_ms) => {
                 self.rows = Some(rows.clone());
@@ -432,7 +436,11 @@ fn list_agents_cached(ctx: &Context) -> AgentsFetch {
             None => AgentsFetch::Failed,
         };
     }
-    if guard.rows.is_none() || guard.last_failed {
+    // Only the very first fetch runs synchronously (e.g. server startup or
+    // offline CLI). Subsequent retries and revalidations always run in the
+    // background with a cooldown so List*/Stats requests never block on a
+    // failing `claude` binary.
+    if guard.last_attempt.is_none() {
         drop(guard);
         let fetched = fetch_agents_status();
         if let Ok(mut guard) = cache.lock() {
@@ -440,7 +448,18 @@ fn list_agents_cached(ctx: &Context) -> AgentsFetch {
         }
         return fetched;
     }
+    if guard.last_failed
+        && guard
+            .last_attempt
+            .is_some_and(|at| at.elapsed() < CLAUDE_RETRY_COOLDOWN)
+    {
+        return match guard.snapshot() {
+            Some((rows, ms)) => AgentsFetch::Ok(rows, ms),
+            None => AgentsFetch::Failed,
+        };
+    }
     guard.refreshing = true;
+    guard.last_attempt = Some(Instant::now());
     let sig_copy = sig;
     thread::spawn(move || {
         let fetched = fetch_agents_status();
