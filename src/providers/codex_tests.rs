@@ -72,16 +72,35 @@ fn automatic_approval_review_does_not_wait_for_user_input() {
     )
     .unwrap();
     let mut sessions = BTreeMap::new();
-    for event in ["UserPromptSubmit", "PreToolUse", "PermissionRequest"] {
-        apply_hook(
-            &mut sessions,
-            &json!({
-                "session_id":"s", "hook_event_name":event,
-                "turn_id":"turn", "transcript_path":transcript
-            }),
-        );
-        assert_eq!(sessions["s"].status, AgentStatus::Running, "{event}");
+    for event_name in ["UserPromptSubmit", "PreToolUse", "PermissionRequest"] {
+        let mut event = json!({
+            "session_id":"s", "hook_event_name":event_name,
+            "turn_id":"turn", "transcript_path":transcript
+        });
+        enrich_auto_review(&mut event);
+        apply_hook(&mut sessions, &event);
+        assert_eq!(sessions["s"].status, AgentStatus::Running, "{event_name}");
     }
+}
+
+#[test]
+fn apply_hook_does_not_read_transcript_on_server() {
+    let root = tempdir().unwrap();
+    let transcript = root.path().join("rollout.jsonl");
+    std::fs::write(
+        &transcript,
+        "{\"type\":\"turn_context\",\"payload\":{\"turn_id\":\"turn\",\"approvals_reviewer\":\"auto_review\"}}\n",
+    )
+    .unwrap();
+    let mut sessions = BTreeMap::new();
+    apply_hook(
+        &mut sessions,
+        &json!({
+            "session_id":"s", "hook_event_name":"PermissionRequest",
+            "turn_id":"turn", "transcript_path":transcript
+        }),
+    );
+    assert_eq!(sessions["s"].status, AgentStatus::Waiting);
 }
 
 #[test]
@@ -97,13 +116,12 @@ fn automatic_approval_review_recovers_a_persisted_waiting_session() {
         "s": {"status":"waiting", "background_only":true, "title":"Keep this title"}
     }))
     .unwrap();
-    apply_hook(
-        &mut sessions,
-        &json!({
-            "session_id":"s", "hook_event_name":"PermissionRequest",
-            "turn_id":"turn", "transcript_path":transcript
-        }),
-    );
+    let mut event = json!({
+        "session_id":"s", "hook_event_name":"PermissionRequest",
+        "turn_id":"turn", "transcript_path":transcript
+    });
+    enrich_auto_review(&mut event);
+    apply_hook(&mut sessions, &event);
     assert_eq!(sessions["s"].status, AgentStatus::Running);
     assert!(!sessions["s"].background_only);
     assert_eq!(sessions["s"].title.as_deref(), Some("Keep this title"));
@@ -130,13 +148,12 @@ fn permission_requests_wait_unless_active_turn_confirms_auto_review() {
             .collect();
         std::fs::write(&transcript, text).unwrap();
         let mut sessions = BTreeMap::new();
-        apply_hook(
-            &mut sessions,
-            &json!({
-                "session_id":"s", "hook_event_name":"PermissionRequest",
-                "turn_id":"turn", "transcript_path":transcript
-            }),
-        );
+        let mut event = json!({
+            "session_id":"s", "hook_event_name":"PermissionRequest",
+            "turn_id":"turn", "transcript_path":transcript
+        });
+        enrich_auto_review(&mut event);
+        apply_hook(&mut sessions, &event);
         assert_eq!(sessions["s"].status, AgentStatus::Waiting, "{contexts:?}");
     }
 }
@@ -157,7 +174,9 @@ fn unavailable_approval_context_preserves_permission_waiting() {
             std::fs::write(&transcript, contents).unwrap();
         }
         let mut sessions = BTreeMap::new();
-        apply_hook(&mut sessions, &event);
+        let mut enriched = event.clone();
+        enrich_auto_review(&mut enriched);
+        apply_hook(&mut sessions, &enriched);
         assert_eq!(sessions["s"].status, AgentStatus::Waiting);
     }
     std::fs::write(
@@ -167,8 +186,69 @@ fn unavailable_approval_context_preserves_permission_waiting() {
     .unwrap();
     event.as_object_mut().unwrap().remove("turn_id");
     let mut sessions = BTreeMap::new();
+    enrich_auto_review(&mut event);
     apply_hook(&mut sessions, &event);
     assert_eq!(sessions["s"].status, AgentStatus::Waiting);
+}
+
+#[test]
+fn auto_review_reads_tail_and_handles_chunk_boundaries() {
+    use std::io::Write;
+    let root = tempdir().unwrap();
+    let transcript = root.path().join("large-rollout.jsonl");
+    let filler = format!(
+        "{{\"type\":\"event_msg\",\"payload\":\"{}\"}}\n",
+        "x".repeat(1000)
+    );
+    let target = "{\"type\":\"turn_context\",\"payload\":{\"turn_id\":\"turn-late\",\"approvals_reviewer\":\"auto_review\"}}\n";
+    let early = "{\"type\":\"turn_context\",\"payload\":{\"turn_id\":\"turn-early\",\"approvals_reviewer\":\"auto_review\"}}\n";
+
+    let mut file = std::fs::File::create(&transcript).unwrap();
+    file.write_all(early.as_bytes()).unwrap();
+    // Write more than AUTO_REVIEW_MAX_TAIL_BYTES of filler so `early` is beyond the tail bound.
+    let prefix_lines = (AUTO_REVIEW_MAX_TAIL_BYTES as usize / filler.len()) + 200;
+    for _ in 0..prefix_lines {
+        file.write_all(filler.as_bytes()).unwrap();
+    }
+    // Place `target` right across a chunk boundary from the end of the file.
+    file.write_all(target.as_bytes()).unwrap();
+    let mut tail_len = 0usize;
+    while tail_len + filler.len() < AUTO_REVIEW_CHUNK_BYTES - 10 {
+        file.write_all(filler.as_bytes()).unwrap();
+        tail_len += filler.len();
+    }
+    drop(file);
+
+    assert!(uses_auto_review(&json!({
+        "hook_event_name":"PermissionRequest",
+        "turn_id":"turn-late",
+        "transcript_path":transcript
+    })));
+    assert!(!uses_auto_review(&json!({
+        "hook_event_name":"PermissionRequest",
+        "turn_id":"turn-early",
+        "transcript_path":transcript
+    })));
+}
+
+#[cfg(unix)]
+#[test]
+fn auto_review_skips_fifo_and_directory_without_blocking() {
+    let root = tempdir().unwrap();
+    assert!(!uses_auto_review(&json!({
+        "hook_event_name":"PermissionRequest",
+        "turn_id":"turn",
+        "transcript_path":root.path()
+    })));
+
+    let fifo = root.path().join("pipe.jsonl");
+    let c_path = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+    assert!(!uses_auto_review(&json!({
+        "hook_event_name":"PermissionRequest",
+        "turn_id":"turn",
+        "transcript_path":fifo
+    })));
 }
 
 #[test]
