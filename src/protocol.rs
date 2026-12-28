@@ -21,6 +21,15 @@ pub enum Request {
     ListAll,
     ListStored,
     Stats,
+    /// Blocks until the server's monotonic state sequence exceeds `since`, or
+    /// until `timeout_ms` elapses. Passing `since: None` returns the current
+    /// sequence immediately without blocking.
+    Watch {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        since: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout_ms: Option<u64>,
+    },
     Remove {
         provider: String,
         session_id: String,
@@ -48,6 +57,10 @@ pub enum Response {
         sessions: Option<Vec<ListedSession>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         stats: Option<Vec<ProviderStats>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        seq: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        changed: Option<bool>,
     },
     Error {
         message: String,
@@ -60,14 +73,18 @@ impl Response {
             message: None,
             sessions: None,
             stats: None,
+            seq: None,
+            changed: None,
         }
     }
 
-    pub fn sessions(sessions: Vec<ListedSession>) -> Self {
+    pub fn sessions_at(sessions: Vec<ListedSession>, seq: u64) -> Self {
         Self::Ok {
             message: None,
             sessions: Some(sessions),
             stats: None,
+            seq: Some(seq),
+            changed: None,
         }
     }
 
@@ -76,6 +93,18 @@ impl Response {
             message: None,
             sessions: None,
             stats: Some(stats),
+            seq: None,
+            changed: None,
+        }
+    }
+
+    pub fn watched(seq: u64, changed: bool) -> Self {
+        Self::Ok {
+            message: None,
+            sessions: None,
+            stats: None,
+            seq: Some(seq),
+            changed: Some(changed),
         }
     }
 

@@ -396,6 +396,24 @@ fn with_session_index(path: &Path, f: impl FnOnce(&HashMap<String, String>)) {
     }
 }
 
+pub(crate) fn needs_title_refresh(
+    ctx: &Context,
+    sessions: &BTreeMap<String, AgentSession>,
+) -> bool {
+    if sessions.is_empty() {
+        return false;
+    }
+    let mut needs = false;
+    with_session_index(&ctx.codex_home.join("session_index.jsonl"), |titles| {
+        needs = sessions.iter().any(|(id, session)| {
+            titles
+                .get(id)
+                .is_some_and(|title| session.title.as_deref() != Some(title.as_str()))
+        });
+    });
+    needs
+}
+
 pub(crate) fn refresh_titles(ctx: &Context, sessions: &mut BTreeMap<String, AgentSession>) -> bool {
     if sessions.is_empty() {
         return false;

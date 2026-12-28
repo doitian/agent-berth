@@ -324,3 +324,172 @@ fn delegators_survive_a_restart_for_both_session_kinds() {
     drop(db);
     assert!(load_from_path(&ctx).unwrap().delegators.is_empty());
 }
+
+#[test]
+fn noop_updates_produce_empty_batches_and_skip_redb_writes() {
+    let root = tempdir().unwrap();
+    let ctx = Context::for_test(root.path(), &root.path().join("agent-berth"));
+    std::fs::create_dir_all(&ctx.state_dir).unwrap();
+    let db = open(&ctx).unwrap();
+    let mut store = Store::default();
+
+    let change = store
+        .update(
+            "claude",
+            serde_json::json!({"session_id":"s1","hook_event_name":"UserPromptSubmit","cwd":"/work"}),
+        )
+        .unwrap();
+    persist_change(&db, &store, &change).unwrap();
+    let snap = store
+        .update(
+            "omp",
+            serde_json::json!({"id":"inst","cwd":"/work","status":{"p1":"busy"},"tabs":["p1"],"delegator":"d1"}),
+        )
+        .unwrap();
+    persist_change(&db, &store, &snap).unwrap();
+
+    let before = std::fs::metadata(ctx.db_path()).unwrap();
+    let before_mtime = before.modified().unwrap();
+    let before_len = before.len();
+    std::thread::sleep(Duration::from_millis(20));
+
+    // Ignored hook (Stop for unknown session) and repeated PreToolUse with same state.
+    let ignored = store
+        .update(
+            "claude",
+            serde_json::json!({"session_id":"unknown","hook_event_name":"Stop"}),
+        )
+        .unwrap();
+    assert!(!ignored.has_persistent_changes());
+    assert!(batch_for_change(&store, &ignored).is_empty());
+    persist_change(&db, &store, &ignored).unwrap();
+
+    let same_hook = store
+        .update(
+            "claude",
+            serde_json::json!({"session_id":"s1","hook_event_name":"PreToolUse","cwd":"/work"}),
+        )
+        .unwrap();
+    assert!(!same_hook.has_persistent_changes());
+    persist_change(&db, &store, &same_hook).unwrap();
+
+    let same_snap = store
+        .update(
+            "omp",
+            serde_json::json!({"id":"inst","cwd":"/work","status":{"p1":"busy"},"tabs":["p1"],"delegator":"d1"}),
+        )
+        .unwrap();
+    assert!(!same_snap.has_persistent_changes());
+    persist_change(&db, &store, &same_snap).unwrap();
+
+    let after = std::fs::metadata(ctx.db_path()).unwrap();
+    assert_eq!(after.modified().unwrap(), before_mtime);
+    assert_eq!(after.len(), before_len);
+}
+
+#[test]
+fn incremental_snapshot_batch_only_includes_dirty_keys() {
+    let mut store = Store::default();
+    let first = store
+        .update(
+            "opencode",
+            serde_json::json!({
+                "id": "inst",
+                "cwd": "/work",
+                "status": {"s1": "busy", "s2": "idle"},
+                "tabs": ["s1", "s2"],
+                "delegator": "boss1"
+            }),
+        )
+        .unwrap();
+    let batch1 = batch_for_change(&store, &first);
+    assert_eq!(batch1.snapshots_upsert.len(), 1);
+    assert_eq!(batch1.hosted_upsert.len(), 1);
+    assert_eq!(batch1.turns_upsert.len(), 2);
+    assert_eq!(batch1.delegators_upsert.len(), 2);
+
+    // Only s1 transitions busy -> idle; s2, hosted tabs, and delegators are unchanged.
+    let second = store
+        .update(
+            "opencode",
+            serde_json::json!({
+                "id": "inst",
+                "cwd": "/work",
+                "status": {"s1": "idle", "s2": "idle"},
+                "tabs": ["s1", "s2"],
+                "delegator": "boss1"
+            }),
+        )
+        .unwrap();
+    let batch2 = batch_for_change(&store, &second);
+    assert_eq!(batch2.snapshots_upsert.len(), 1);
+    assert!(batch2.hosted_upsert.is_empty());
+    assert_eq!(batch2.turns_upsert.len(), 1);
+    assert_eq!(batch2.turns_upsert[0].0, "opencode\0s1");
+    assert!(batch2.delegators_upsert.is_empty());
+}
+
+#[test]
+fn prefix_range_hook_prune_preserves_other_providers_with_shared_prefix() {
+    let root = tempdir().unwrap();
+    let ctx = Context::for_test(root.path(), &root.path().join("agent-berth"));
+    std::fs::create_dir_all(&ctx.state_dir).unwrap();
+    let db = open(&ctx).unwrap();
+
+    let seed = DbBatch {
+        hooks_upsert: vec![
+            ("omp\0stale".into(), AgentSession::default()),
+            ("omp\0keep".into(), AgentSession::default()),
+            ("omp2\0keep2".into(), AgentSession::default()),
+            ("claude\0keepc".into(), AgentSession::default()),
+        ],
+        ..DbBatch::default()
+    };
+    commit_batch(&db, &seed).unwrap();
+
+    let prune = DbBatch {
+        hooks_prune_provider: Some(("omp".into(), BTreeSet::from(["keep".into()]))),
+        ..DbBatch::default()
+    };
+    commit_batch(&db, &prune).unwrap();
+    drop(db);
+
+    let loaded = load_from_path(&ctx).unwrap();
+    assert!(!loaded.hooks["omp"].contains_key("stale"));
+    assert!(loaded.hooks["omp"].contains_key("keep"));
+    assert!(loaded.hooks["omp2"].contains_key("keep2"));
+    assert!(loaded.hooks["claude"].contains_key("keepc"));
+}
+
+#[test]
+fn resumed_removal_is_cleared_atomically_on_next_report() {
+    let root = tempdir().unwrap();
+    let ctx = Context::for_test(root.path(), &root.path().join("agent-berth"));
+    std::fs::create_dir_all(&ctx.state_dir).unwrap();
+    let db = open(&ctx).unwrap();
+    let mut store = Store::default();
+
+    let change = store
+        .update(
+            "claude",
+            serde_json::json!({"session_id":"s1","hook_event_name":"UserPromptSubmit","cwd":"/work"}),
+        )
+        .unwrap();
+    persist_change(&db, &store, &change).unwrap();
+    let packed = store.mark_resumed("claude", "s1");
+    persist_removal(&db, "claude", "s1", packed).unwrap();
+
+    // Even a same-state hook lifts the non-manual resume hide in redb.
+    let next = store
+        .update(
+            "claude",
+            serde_json::json!({"session_id":"s1","hook_event_name":"PreToolUse","cwd":"/work"}),
+        )
+        .unwrap();
+    assert!(next.has_persistent_changes());
+    persist_change(&db, &store, &next).unwrap();
+    drop(db);
+
+    let loaded = load_from_path(&ctx).unwrap();
+    assert!(!loaded.is_removed("claude", "s1"));
+}

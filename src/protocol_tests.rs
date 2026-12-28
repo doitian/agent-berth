@@ -117,4 +117,39 @@ fn request_response_roundtrip() {
     let ok = serde_json::to_string(&Response::ok()).unwrap();
     let parsed: Response = serde_json::from_str(&ok).unwrap();
     assert!(matches!(parsed, Response::Ok { sessions: None, .. }));
+
+    let watch = Request::Watch {
+        since: Some(42),
+        timeout_ms: Some(5000),
+    };
+    let text = serde_json::to_string(&watch).unwrap();
+    assert!(text.contains("\"op\":\"watch\""));
+    assert!(matches!(
+        serde_json::from_str(&text).unwrap(),
+        Request::Watch {
+            since: Some(42),
+            timeout_ms: Some(5000)
+        }
+    ));
+
+    let watched = serde_json::to_string(&Response::watched(43, true)).unwrap();
+    assert!(matches!(
+        serde_json::from_str(&watched).unwrap(),
+        Response::Ok {
+            seq: Some(43),
+            changed: Some(true),
+            ..
+        }
+    ));
+
+    let with_seq = serde_json::to_string(&Response::sessions_at(Vec::new(), 7)).unwrap();
+    assert!(matches!(
+        serde_json::from_str(&with_seq).unwrap(),
+        Response::Ok {
+            sessions: Some(_),
+            seq: Some(7),
+            changed: None,
+            ..
+        }
+    ));
 }

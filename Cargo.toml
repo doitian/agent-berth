@@ -28,7 +28,6 @@ anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 ctrlc = { version = "3", features = ["termination"] }
 crossterm = "0.29"
-interprocess = "2"
 notify = "8"
 ratatui = { version = "0.30", default-features = false, features = ["crossterm", "unstable-rendered-line-info"] }
 redb = "4.3.0"
@@ -46,10 +45,12 @@ windows-sys = { version = "0.61", features = [
     "Win32_Security",
     "Win32_Security_Authorization",
     "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_IO",
     "Win32_System_Pipes",
     "Win32_System_Threading",
     "Win32_Storage_FileSystem",
 ] }
 
 [dev-dependencies]
+interprocess = "2"
 tempfile = "3"
