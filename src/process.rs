@@ -13,17 +13,27 @@ pub fn pid_alive(pid: u32) -> bool {
 }
 
 /// Process ids from `pid` up to its root ancestor, starting with `pid`.
+#[cfg(test)]
 pub fn ancestors(pid: u32) -> Vec<u32> {
-    Table::default().ancestors(pid)
+    if pid == 0 {
+        return Vec::new();
+    }
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        walk_ancestors_with(pid, single_process)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        Table::default().ancestors(pid)
+    }
 }
 
 type Processes = std::collections::HashMap<u32, Process>;
 type Children = std::collections::HashMap<u32, Vec<u32>>;
 
-/// One process listing shared by every lookup made through it. Listing
-/// spawns `ps` on unix, which costs tens of milliseconds, so callers that
-/// resolve many sessions at once take it a single time; it is listed on first
-/// use, so a table nobody asks runs nothing.
+/// One OS process table snapshot shared by every lookup made through it.
+/// Callers that resolve many sessions at once share a single table; it is
+/// populated on first use, so a table nobody asks runs nothing.
 #[derive(Default)]
 pub struct Table {
     processes: std::sync::OnceLock<Processes>,
@@ -85,13 +95,6 @@ struct Process {
     name: String,
 }
 
-/// Whether the tree rooted at `pid` — including `pid` itself — contains a
-/// live process named `name`, skipping `exclude` (the caller's own pid, which
-/// would otherwise match its own pane).
-pub fn tree_contains_named(pid: u32, name: &str, exclude: u32) -> bool {
-    Table::default().tree_contains_named(pid, name, exclude)
-}
-
 fn tree_contains(
     pid: u32,
     name: &str,
@@ -124,10 +127,22 @@ pub fn ancestor_named(name: &str) -> Option<u32> {
 }
 
 /// Like ancestor_named, matching the nearest ancestor with any of the names
-/// while taking only one process snapshot.
+/// while inspecting only the ancestor chain on platforms with per-PID lookup.
 pub fn ancestor_named_any(names: &[&str]) -> Option<u32> {
-    let processes = processes();
-    find_ancestor_any(std::process::id(), names, &processes)
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        find_ancestor_from_parent(
+            std::process::id(),
+            std::os::unix::process::parent_id(),
+            names,
+            single_process,
+        )
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let processes = processes();
+        find_ancestor_any(std::process::id(), names, &processes)
+    }
 }
 
 #[cfg(test)]
@@ -139,6 +154,7 @@ fn find_ancestor(
     find_ancestor_any(pid, &[name], processes)
 }
 
+#[cfg(any(not(any(target_os = "macos", target_os = "linux")), test))]
 fn find_ancestor_any(
     pid: u32,
     names: &[&str],
@@ -152,6 +168,26 @@ fn find_ancestor_any(
                 .get(pid)
                 .is_some_and(|process| names.iter().any(|name| process_named(&process.name, name)))
         })
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
+fn find_ancestor_from_parent(
+    self_pid: u32,
+    first_parent: u32,
+    names: &[&str],
+    mut lookup: impl FnMut(u32) -> Option<Process>,
+) -> Option<u32> {
+    let mut visited = vec![self_pid];
+    let mut current = first_parent;
+    while current != 0 && visited.len() < 256 && !visited.contains(&current) {
+        visited.push(current);
+        let process = lookup(current)?;
+        if names.iter().any(|name| process_named(&process.name, name)) {
+            return Some(current);
+        }
+        current = process.parent;
+    }
+    None
 }
 
 fn process_named(process: &str, name: &str) -> bool {
@@ -180,7 +216,166 @@ fn walk_ancestors(pid: u32, processes: &std::collections::HashMap<u32, Process>)
     chain
 }
 
-#[cfg(unix)]
+#[cfg(test)]
+fn walk_ancestors_with(pid: u32, mut lookup: impl FnMut(u32) -> Option<Process>) -> Vec<u32> {
+    let mut chain = vec![pid];
+    let mut current = pid;
+    while chain.len() < 256 {
+        let Some(process) = lookup(current) else {
+            break;
+        };
+        let parent = process.parent;
+        if parent == 0 || chain.contains(&parent) {
+            break;
+        }
+        chain.push(parent);
+        current = parent;
+    }
+    chain
+}
+
+#[cfg(target_os = "macos")]
+fn processes() -> Processes {
+    let estimated = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
+    if estimated <= 0 {
+        return Processes::new();
+    }
+    let mut pids: Vec<libc::pid_t> = Vec::new();
+    let mut count = 0usize;
+    for attempt in 0..4 {
+        let capacity = (estimated as usize) * (attempt + 1) + 64;
+        pids.resize(capacity, 0);
+        let bytes = (capacity * std::mem::size_of::<libc::pid_t>()) as libc::c_int;
+        let ret = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), bytes) };
+        if ret <= 0 {
+            return Processes::new();
+        }
+        count = (ret as usize).min(capacity);
+        if count < capacity {
+            break;
+        }
+    }
+    let mut map = Processes::with_capacity(count);
+    for &raw_pid in &pids[..count] {
+        let Ok(pid) = u32::try_from(raw_pid) else {
+            continue;
+        };
+        if pid == 0 {
+            continue;
+        }
+        if let Some(process) = single_process(pid) {
+            map.insert(pid, process);
+        }
+    }
+    map
+}
+
+#[cfg(target_os = "macos")]
+fn single_process(pid: u32) -> Option<Process> {
+    let raw_pid = libc::c_int::try_from(pid).ok()?;
+    let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::uninit();
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    let ret = unsafe {
+        libc::proc_pidinfo(
+            raw_pid,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            info.as_mut_ptr().cast(),
+            size,
+        )
+    };
+    if ret == size {
+        let info = unsafe { info.assume_init() };
+        if info.pbi_pid != pid {
+            return None;
+        }
+        let name = c_buf_to_string(&info.pbi_name);
+        let name = if name.is_empty() {
+            c_buf_to_string(&info.pbi_comm)
+        } else {
+            name
+        };
+        return Some(Process {
+            parent: info.pbi_ppid,
+            name,
+        });
+    }
+    let mut short = std::mem::MaybeUninit::<libc::proc_bsdshortinfo>::uninit();
+    let short_size = std::mem::size_of::<libc::proc_bsdshortinfo>() as libc::c_int;
+    let ret = unsafe {
+        libc::proc_pidinfo(
+            raw_pid,
+            libc::PROC_PIDT_SHORTBSDINFO,
+            0,
+            short.as_mut_ptr().cast(),
+            short_size,
+        )
+    };
+    if ret == short_size {
+        let short = unsafe { short.assume_init() };
+        if short.pbsi_pid != pid {
+            return None;
+        }
+        return Some(Process {
+            parent: short.pbsi_ppid,
+            name: c_buf_to_string(&short.pbsi_comm),
+        });
+    }
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn c_buf_to_string(buf: &[libc::c_char]) -> String {
+    let bytes: &[u8] = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), buf.len()) };
+    let len = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    String::from_utf8_lossy(&bytes[..len]).into_owned()
+}
+
+#[cfg(target_os = "linux")]
+fn processes() -> Processes {
+    let mut processes = Processes::new();
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return processes;
+    };
+    for entry in entries.flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .filter(|name| name.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|name| name.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        if let Some(process) = single_process(pid) {
+            processes.insert(pid, process);
+        }
+    }
+    processes
+}
+
+#[cfg(target_os = "linux")]
+fn single_process(pid: u32) -> Option<Process> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let (found_pid, process) = parse_proc_stat(&stat)?;
+    (found_pid == pid).then_some(process)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_proc_stat(stat: &str) -> Option<(u32, Process)> {
+    let open = stat.find('(')?;
+    let close = stat.rfind(')')?;
+    if close <= open {
+        return None;
+    }
+    let pid: u32 = stat[..open].trim().parse().ok()?;
+    let name = stat[open + 1..close].to_string();
+    let mut rest = stat[close + 1..].split_whitespace();
+    let _state = rest.next()?;
+    let parent: u32 = rest.next()?.parse().ok()?;
+    Some((pid, Process { parent, name }))
+}
+
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
 fn processes() -> std::collections::HashMap<u32, Process> {
     let output = std::process::Command::new("ps")
         .args(["-Ao", "pid=,ppid=,comm="])
@@ -198,7 +393,7 @@ fn processes() -> std::collections::HashMap<u32, Process> {
     processes
 }
 
-#[cfg(any(unix, test))]
+#[cfg(any(all(unix, not(any(target_os = "macos", target_os = "linux"))), test))]
 fn parse_process(line: &str) -> Option<(u32, Process)> {
     let (pid, rest) = line.trim_start().split_once(char::is_whitespace)?;
     let (parent, name) = rest.trim_start().split_once(char::is_whitespace)?;

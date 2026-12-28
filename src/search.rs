@@ -5,6 +5,7 @@ use anyhow::Result;
 use crate::host;
 use crate::hubs::tmux::showing_pane;
 use crate::paths::Context;
+use crate::process;
 use crate::store::{ListedSession, now_ms};
 use crate::tmux::Pane;
 use crate::{db, list, pick};
@@ -24,17 +25,24 @@ pub fn run(
         delegated_by,
         now_ms(),
     );
+    let processes = process::Table::default();
     let panes = match tmux_pane {
         Some(pane_id) => {
             let panes = host::list_panes();
-            sessions = showing(sessions, &panes, pane_id.trim(), std::process::id());
+            sessions = showing_with_processes(
+                sessions,
+                &panes,
+                pane_id.trim(),
+                std::process::id(),
+                &processes,
+            );
             Some(panes)
         }
         None => None,
     };
     if json {
         let json = match &panes {
-            Some(panes) => list::to_json_with_panes(&sessions, panes)?,
+            Some(panes) => list::to_json_with_panes_and_processes(&sessions, panes, &processes)?,
             None => list::to_json(&sessions)?,
         };
         println!("{json}");
@@ -77,15 +85,28 @@ fn filter(
 
 /// Sessions that the terminal pane `pane_id` shows right now. A session
 /// hosted there only as a background tab, or one that has ended, is left out.
+#[cfg(test)]
 fn showing(
     sessions: Vec<ListedSession>,
     panes: &[Pane],
     pane_id: &str,
     me: u32,
 ) -> Vec<ListedSession> {
+    showing_with_processes(sessions, panes, pane_id, me, &process::Table::default())
+}
+
+fn showing_with_processes(
+    sessions: Vec<ListedSession>,
+    panes: &[Pane],
+    pane_id: &str,
+    me: u32,
+    processes: &process::Table,
+) -> Vec<ListedSession> {
     sessions
         .into_iter()
-        .filter(|session| showing_pane(session, panes, me).is_some_and(|pane| pane.id == pane_id))
+        .filter(|session| {
+            showing_pane(session, panes, me, processes).is_some_and(|pane| pane.id == pane_id)
+        })
         .collect()
 }
 

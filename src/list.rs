@@ -6,6 +6,7 @@ use crate::db;
 use crate::host::{self, Host};
 use crate::hubs::tmux::running_pane;
 use crate::paths::{self, Context};
+use crate::process;
 use crate::store::ListedSession;
 use crate::tmux::Pane;
 
@@ -46,23 +47,49 @@ pub(crate) fn to_json(sessions: &[ListedSession]) -> Result<String> {
 
 /// Like [`to_json`], with terminal panes the caller already listed.
 pub(crate) fn to_json_with_panes(sessions: &[ListedSession], panes: &[Pane]) -> Result<String> {
-    Ok(serde_json::to_string_pretty(&json_values(
+    to_json_with_panes_and_processes(sessions, panes, &process::Table::default())
+}
+
+/// Like [`to_json_with_panes`], reusing a process table the caller already built.
+pub(crate) fn to_json_with_panes_and_processes(
+    sessions: &[ListedSession],
+    panes: &[Pane],
+    processes: &process::Table,
+) -> Result<String> {
+    Ok(serde_json::to_string_pretty(&json_values_with_processes(
         sessions,
         panes,
         std::process::id(),
+        processes,
     )?)?)
 }
 
 /// Like [`to_json`], for a single session printed as a bare object.
 pub(crate) fn to_json_object(session: &ListedSession, panes: &[Pane]) -> Result<String> {
-    let mut values = json_values(std::slice::from_ref(session), panes, std::process::id())?;
+    let processes = process::Table::default();
+    let mut values = json_values_with_processes(
+        std::slice::from_ref(session),
+        panes,
+        std::process::id(),
+        &processes,
+    )?;
     Ok(serde_json::to_string_pretty(&values.remove(0))?)
 }
 
+#[cfg(test)]
 fn json_values(
     sessions: &[ListedSession],
     panes: &[Pane],
     me: u32,
+) -> Result<Vec<serde_json::Value>> {
+    json_values_with_processes(sessions, panes, me, &process::Table::default())
+}
+
+fn json_values_with_processes(
+    sessions: &[ListedSession],
+    panes: &[Pane],
+    me: u32,
+    processes: &process::Table,
 ) -> Result<Vec<serde_json::Value>> {
     sessions
         .iter()
@@ -70,7 +97,7 @@ fn json_values(
             let mut value = serde_json::to_value(session)?;
             if let Some(map) = value.as_object_mut() {
                 map.insert("id".into(), session.id().into());
-                if let Some(pane) = running_pane(session, panes, me) {
+                if let Some(pane) = running_pane(session, panes, me, processes) {
                     let key = match pane.host {
                         Host::Tmux => "tmux_pane",
                         Host::Herdr => "herdr_terminal",

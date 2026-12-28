@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -10,6 +10,7 @@ use crate::git;
 use crate::host;
 use crate::hubs::tmux::running_pane;
 use crate::paths::Context as AppContext;
+use crate::process;
 use crate::store::ListedSession;
 use crate::tmux::{self, Pane};
 
@@ -63,8 +64,13 @@ pub fn run(
         })
         .context("selected session is no longer active")?;
     let panes = panes(!session)?;
-    let pane = running_pane(current, &panes, std::process::id())
-        .context("selected session is no longer active")?;
+    let pane = running_pane(
+        current,
+        &panes,
+        std::process::id(),
+        &process::Table::default(),
+    )
+    .context("selected session is no longer active")?;
     host::attach(&pane)
 }
 
@@ -80,16 +86,18 @@ fn panes(all: bool) -> Result<Vec<Pane>> {
 
 fn collect(sessions: &[ListedSession], panes: &[Pane]) -> Vec<Candidate> {
     let me = std::process::id();
+    let processes = process::Table::default();
+    let mut branches: HashMap<String, Option<String>> = HashMap::new();
     let mut ordered: Vec<&ListedSession> = sessions.iter().collect();
     ordered.sort_by_key(|session| std::cmp::Reverse(session.last_report_ms));
     let mut seen = HashSet::new();
     let mut candidates = Vec::new();
     for item in ordered {
-        let Some(pane) = running_pane(item, panes, me) else {
+        let Some(pane) = running_pane(item, panes, me, &processes) else {
             continue;
         };
         if seen.insert(pane.id.clone()) {
-            candidates.push(Candidate::new(pane, item.clone()));
+            candidates.push(Candidate::with_branches(pane, item.clone(), &mut branches));
         }
     }
     candidates.sort_by(|left, right| left.id().cmp(right.id()));
@@ -139,13 +147,25 @@ struct Candidate {
 }
 
 impl Candidate {
+    #[cfg(test)]
     fn new(pane: Pane, session: ListedSession) -> Self {
+        Self::with_branches(pane, session, &mut HashMap::new())
+    }
+
+    fn with_branches(
+        pane: Pane,
+        session: ListedSession,
+        branches: &mut HashMap<String, Option<String>>,
+    ) -> Self {
         let cwd = session
             .cwd
             .clone()
             .filter(|cwd| !cwd.is_empty())
             .unwrap_or_else(|| pane.path.clone());
-        let branch = git::branch(Path::new(&cwd));
+        let branch = branches
+            .entry(cwd.clone())
+            .or_insert_with(|| git::branch(Path::new(&cwd)))
+            .clone();
         Self {
             pane,
             session,

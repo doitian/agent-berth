@@ -1465,9 +1465,10 @@ pub fn run_tmux(ctx: &Context) -> Result<()> {
     // Without a running tmux server there are no panes; the spawn below
     // creates the session.
     let panes = tmux::list_panes(true).unwrap_or_default();
+    let processes = process::Table::default();
     if let Some(pane) = panes
         .iter()
-        .find(|pane| process::tree_contains_named(pane.pid, name, me))
+        .find(|pane| processes.tree_contains_named(pane.pid, name, me))
     {
         return tmux::attach_pane(pane);
     }

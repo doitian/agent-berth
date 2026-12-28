@@ -7,6 +7,7 @@ use crate::host;
 use crate::hubs::tmux::{running_pane, showing_pane};
 use crate::paths::Context as AppContext;
 use crate::pick;
+use crate::process;
 use crate::status::Source;
 use crate::store::ListedSession;
 use crate::tmux::Pane;
@@ -42,8 +43,9 @@ fn target<'a>(
     me: u32,
     force: bool,
 ) -> Result<&'a Pane> {
+    let processes = process::Table::default();
     let shown = (!session.exited)
-        .then(|| showing_pane(session, panes, me))
+        .then(|| showing_pane(session, panes, me, &processes))
         .flatten();
     let Some(pane) = shown else {
         bail!("{}", no_pane(session));
@@ -53,7 +55,8 @@ fn target<'a>(
         .filter(|other| {
             (other.provider != session.provider || other.session_id != session.session_id)
                 && other.parent_id.is_none()
-                && running_pane(other, panes, me).is_some_and(|theirs| theirs.id == pane.id)
+                && running_pane(other, panes, me, &processes)
+                    .is_some_and(|theirs| theirs.id == pane.id)
         })
         .map(|other| format!("{} {}", other.provider, other.id()))
         .collect();

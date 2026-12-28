@@ -106,15 +106,15 @@ fn closed_tab_is_never_located_through_the_shared_server() {
     let panes = [pane("%1", me, "/work")];
     // The server descends from the pane of the TUI that started it.
     let mut session = plugin(me, Vec::new());
-    assert!(resolve_session_pane(&panes, &session, 0, &crate::process::Table::default()).is_some());
+    let processes = crate::process::Table::default();
+    assert!(resolve_session_pane(&panes, &session, 0, &processes).is_some());
     session.tabbed = true;
-    assert!(resolve_session_pane(&panes, &session, 0, &crate::process::Table::default()).is_none());
-    assert!(running_pane(&session, &panes, 0).is_none());
+    assert!(resolve_session_pane(&panes, &session, 0, &processes).is_none());
+    assert!(running_pane(&session, &panes, 0, &processes).is_none());
 
     session.pane_pid = Some(me);
     session.front = true;
-    let resolved =
-        resolve_session_pane(&panes, &session, 0, &crate::process::Table::default()).unwrap();
+    let resolved = resolve_session_pane(&panes, &session, 0, &processes).unwrap();
     assert_eq!(resolved.pane.id, "%1");
     assert!(resolved.own_content);
 }
@@ -128,6 +128,7 @@ fn ended_plugin_session_has_no_pane() {
     // The pane runs the agent's binary in the session's directory, so only
     // the ended process keeps the pane from being attributed to it.
     let ended = plugin(u32::MAX, vec![comm.trim().into()]);
-    assert!(resolve_session_pane(&panes, &ended, 0, &crate::process::Table::default()).is_some());
-    assert!(running_pane(&ended, &panes, 0).is_none());
+    let processes = crate::process::Table::default();
+    assert!(resolve_session_pane(&panes, &ended, 0, &processes).is_some());
+    assert!(running_pane(&ended, &panes, 0, &processes).is_none());
 }
