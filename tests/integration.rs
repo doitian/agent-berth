@@ -3630,3 +3630,267 @@ fn server_sigterm_exits_cleanly_even_after_socket_is_unlinked() {
         "{sessions:?}"
     );
 }
+
+#[test]
+fn watch_wakes_immediately_on_state_changes_and_times_out_cleanly() {
+    let mut sandbox = Sandbox::new();
+    sandbox.start();
+
+    let initial = sandbox.request(json!({"op": "watch"}));
+    assert_eq!(initial["status"], "ok", "{initial}");
+    assert_eq!(initial["changed"], false, "{initial}");
+    let seq0 = initial["seq"].as_u64().expect("initial watch seq");
+
+    // Timeout returns changed=false cleanly without hanging.
+    let timed_out = sandbox.request(json!({
+        "op": "watch",
+        "since": seq0,
+        "timeout_ms": 100
+    }));
+    assert_eq!(timed_out["status"], "ok", "{timed_out}");
+    assert_eq!(timed_out["changed"], false, "{timed_out}");
+    assert_eq!(timed_out["seq"].as_u64(), Some(seq0));
+
+    // A state mutation wakes a blocked Watch subscriber immediately.
+    let endpoint = sandbox.endpoint.clone();
+    let watcher = std::thread::spawn(move || {
+        use interprocess::local_socket::Stream;
+        use interprocess::local_socket::prelude::*;
+        use std::io::{BufRead, BufReader, Write};
+
+        #[cfg(windows)]
+        let name = endpoint
+            .to_ns_name::<interprocess::local_socket::GenericNamespaced>()
+            .unwrap();
+        #[cfg(unix)]
+        let name = Path::new(&endpoint)
+            .to_fs_name::<interprocess::local_socket::GenericFilePath>()
+            .unwrap();
+        let mut stream = Stream::connect(name).unwrap();
+        let req = format!(
+            "{}\n",
+            json!({"op": "watch", "since": seq0, "timeout_ms": 5000})
+        );
+        stream.write_all(req.as_bytes()).unwrap();
+        stream.flush().unwrap();
+        let mut line = String::new();
+        BufReader::new(stream).read_line(&mut line).unwrap();
+        serde_json::from_str::<Value>(&line).unwrap()
+    });
+
+    std::thread::sleep(Duration::from_millis(60));
+    let start = Instant::now();
+    sandbox.hook(
+        "claude",
+        "watch-target",
+        "UserPromptSubmit",
+        Some(std::process::id()),
+    );
+    let reply = watcher.join().unwrap();
+    let wake_latency = start.elapsed();
+    assert_eq!(reply["status"], "ok", "{reply}");
+    assert_eq!(reply["changed"], true, "{reply}");
+    assert!(
+        reply["seq"].as_u64().unwrap() > seq0,
+        "expected seq > {seq0}: {reply}"
+    );
+    assert!(
+        wake_latency < Duration::from_secs(1),
+        "watch wake took too long: {wake_latency:?}"
+    );
+}
+
+#[test]
+fn wait_wakes_immediately_on_turn_end_and_detects_process_exit() {
+    let mut sandbox = Sandbox::new();
+    sandbox.start();
+    let mut agent = sandbox.spawn_agent();
+    let pid = Some(agent.id());
+    sandbox.hook("claude", "fast-wait", "UserPromptSubmit", pid);
+    let id = stable_id(&sandbox, "claude", "fast-wait");
+
+    let child = sandbox
+        .berth()
+        .args(["wait", &id, "--timeout", "10s"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(120));
+    let start = Instant::now();
+    sandbox.hook("claude", "fast-wait", "Stop", pid);
+    let output = support::finish(child);
+    let elapsed = start.elapsed();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "done");
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "wait did not wake promptly: {elapsed:?}"
+    );
+
+    // Killing the process without SessionEnd causes wait to report `gone`.
+    sandbox.hook("claude", "fast-wait", "UserPromptSubmit", pid);
+    let child = sandbox
+        .berth()
+        .args(["wait", &id, "--timeout", "10s"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(120));
+    let _ = agent.kill();
+    let _ = agent.wait();
+    let output = support::finish(child);
+    assert_eq!(
+        output.status.code(),
+        Some(3),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "gone");
+}
+
+#[test]
+fn server_rejects_oversized_ipc_request_and_keeps_serving() {
+    use interprocess::local_socket::Stream;
+    use interprocess::local_socket::prelude::*;
+    use std::io::{BufRead, BufReader, Write};
+
+    let mut sandbox = Sandbox::new();
+    sandbox.start();
+    #[cfg(windows)]
+    let name = sandbox
+        .endpoint
+        .clone()
+        .to_ns_name::<interprocess::local_socket::GenericNamespaced>()
+        .unwrap();
+    #[cfg(unix)]
+    let name = Path::new(&sandbox.endpoint)
+        .to_fs_name::<interprocess::local_socket::GenericFilePath>()
+        .unwrap();
+    let mut stream = Stream::connect(name).unwrap();
+    let chunk = vec![b'a'; 64 * 1024];
+    for _ in 0..20 {
+        if stream.write_all(&chunk).is_err() {
+            break;
+        }
+    }
+    let _ = stream.flush();
+    let mut reply = String::new();
+    let _ = BufReader::new(stream).read_line(&mut reply);
+    if !reply.is_empty() {
+        let resp: Value = serde_json::from_str(&reply).unwrap();
+        assert_eq!(resp["status"], "error", "{resp}");
+    }
+
+    // Normal IPC requests continue to succeed immediately after the oversized frame.
+    let ping = sandbox.request(json!({"op": "ping"}));
+    assert_eq!(ping["status"], "ok", "{ping}");
+}
+
+#[test]
+fn noop_notify_and_memo_do_not_rewrite_state_db() {
+    let mut sandbox = Sandbox::new();
+    sandbox.start();
+    sandbox.notify(
+        "omp",
+        json!({
+            "id": "noop-inst",
+            "pid": std::process::id(),
+            "cwd": sandbox.project(),
+            "status": {"s1": "busy"},
+            "titles": {"s1": "Steady"}
+        }),
+    );
+    let id = stable_id(&sandbox, "omp", "s1");
+    success(sandbox.berth().args(["memo", &id, "same note"]));
+
+    let db_path = sandbox.root.path().join("state/agent-berth/state.redb");
+    let before = fs::metadata(&db_path).unwrap();
+    let before_mtime = before.modified().unwrap();
+    let before_len = before.len();
+    std::thread::sleep(Duration::from_millis(50));
+
+    // Identical plugin snapshot, identical memo, and ignored hook must skip redb writes.
+    sandbox.notify(
+        "omp",
+        json!({
+            "id": "noop-inst",
+            "pid": std::process::id(),
+            "cwd": sandbox.project(),
+            "status": {"s1": "busy"},
+            "titles": {"s1": "Steady"}
+        }),
+    );
+    success(sandbox.berth().args(["memo", &id, "same note"]));
+    sandbox.hook("claude", "unknown-stop", "Stop", None);
+
+    let after = fs::metadata(&db_path).unwrap();
+    assert_eq!(after.modified().unwrap(), before_mtime);
+    assert_eq!(after.len(), before_len);
+}
+
+#[test]
+fn concurrent_queries_and_notify_burst_complete_cleanly() {
+    let mut sandbox = Sandbox::new();
+    sandbox.start();
+
+    let mut handles = Vec::new();
+    for worker in 0..6 {
+        let endpoint = sandbox.endpoint.clone();
+        let project = sandbox.project();
+        handles.push(std::thread::spawn(move || {
+            use interprocess::local_socket::Stream;
+            use interprocess::local_socket::prelude::*;
+            use std::io::{BufRead, BufReader, Write};
+
+            for i in 0..10 {
+                #[cfg(windows)]
+                let name = endpoint
+                    .clone()
+                    .to_ns_name::<interprocess::local_socket::GenericNamespaced>()
+                    .unwrap();
+                #[cfg(unix)]
+                let name = Path::new(&endpoint)
+                    .to_fs_name::<interprocess::local_socket::GenericFilePath>()
+                    .unwrap();
+                let mut stream = Stream::connect(name).unwrap();
+                let req = if worker % 2 == 0 {
+                    json!({
+                        "op": "notify",
+                        "provider": "claude",
+                        "payload": {
+                            "session_id": format!("burst-{worker}-{i}"),
+                            "hook_event_name": "UserPromptSubmit",
+                            "pid": std::process::id(),
+                            "cwd": project
+                        }
+                    })
+                } else {
+                    match i % 3 {
+                        0 => json!({"op": "list_stored"}),
+                        1 => json!({"op": "stats"}),
+                        _ => json!({"op": "ping"}),
+                    }
+                };
+                let mut line = serde_json::to_vec(&req).unwrap();
+                line.push(b'\n');
+                stream.write_all(&line).unwrap();
+                stream.flush().unwrap();
+                let mut reply = String::new();
+                BufReader::new(stream).read_line(&mut reply).unwrap();
+                let resp: Value = serde_json::from_str(&reply).unwrap();
+                assert_eq!(resp["status"], "ok", "{resp}");
+            }
+        }));
+    }
+    for handle in handles {
+        handle.join().unwrap();
+    }
+    assert_eq!(sandbox.sessions(false).len(), 30);
+}

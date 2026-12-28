@@ -7,12 +7,14 @@ use crate::db;
 use crate::duration::format_duration;
 use crate::herdr;
 use crate::host::{self, Host};
+use crate::ipc::{self, WatchClient, WatchEvent};
 use crate::paths::{Context as AppContext, DELEGATOR_ENV};
 use crate::resume;
 use crate::self_cmd;
 use crate::tmux::{self, Pane};
 
 const POLL: Duration = Duration::from_millis(500);
+const PANE_CHECK: Duration = Duration::from_millis(500);
 
 /// Whose stable id the new agent gets as its delegator, to `reply` to.
 pub enum Delegator {
@@ -135,21 +137,66 @@ fn await_report(
     list: impl Fn() -> Result<Vec<Pane>>,
 ) -> Result<Option<String>> {
     let deadline = Instant::now() + timeout;
+    let mut client = WatchClient::connect(ctx, ipc::DEFAULT_TIMEOUT).ok();
     loop {
         let panes = list()?;
         if !panes.iter().any(|pane| pane.id == pane_id) {
             bail!("the agent in {pane_id} exited before reporting; run `agent-berth doctor`");
         }
-        let sessions = db::query_stored(ctx)?;
+        let (sessions, mut seq) = fetch_stored(ctx, &mut client)?;
         if let Some(this) = self_cmd::in_pane(&sessions, &panes, pane_id).first() {
             return Ok(Some(this.id()));
         }
-        let now = Instant::now();
-        if now >= deadline {
-            return Ok(None);
+        loop {
+            let now = Instant::now();
+            if now >= deadline {
+                return Ok(None);
+            }
+            let remaining = deadline - now;
+            if let (Some(watch), Some(cur_seq)) = (client.as_mut(), seq) {
+                match watch.watch(Some(cur_seq), remaining.min(PANE_CHECK)) {
+                    Ok(WatchEvent::Changed(_)) => break,
+                    Ok(WatchEvent::Timeout(next_seq)) => {
+                        seq = Some(next_seq);
+                        let panes = list()?;
+                        if !panes.iter().any(|pane| pane.id == pane_id) {
+                            bail!(
+                                "the agent in {pane_id} exited before reporting; run `agent-berth doctor`"
+                            );
+                        }
+                        if Instant::now() >= deadline {
+                            return Ok(None);
+                        }
+                    }
+                    Err(_) => {
+                        client = None;
+                        break;
+                    }
+                }
+            } else {
+                std::thread::sleep(POLL.min(remaining));
+                break;
+            }
         }
-        std::thread::sleep(POLL.min(deadline - now));
     }
+}
+
+fn fetch_stored(
+    ctx: &AppContext,
+    client: &mut Option<WatchClient>,
+) -> Result<(Vec<crate::store::ListedSession>, Option<u64>)> {
+    if client.is_none() {
+        *client = WatchClient::connect(ctx, ipc::DEFAULT_TIMEOUT).ok();
+    }
+    if let Some(conn) = client.as_mut() {
+        match conn.list_stored() {
+            Ok(res) => return Ok(res),
+            Err(_) => {
+                *client = None;
+            }
+        }
+    }
+    Ok((db::query_stored(ctx)?, None))
 }
 
 fn window_name(program: &str) -> String {

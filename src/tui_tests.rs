@@ -1958,40 +1958,39 @@ fn logos_cover_known_providers() {
 }
 
 #[test]
-fn poll_timeout_waits_for_the_next_deadline_within_bounds() {
+fn next_timeout_waits_for_the_earliest_real_deadline_without_polling_in_flight() {
     let mut app = App::new(&test_ctx());
     let now = Instant::now();
-    let far = now + Duration::from_secs(5);
-    assert_eq!(app.poll_timeout(now, far), TICK);
+    let far = now + Duration::from_secs(30);
+    assert_eq!(app.next_timeout(now, None, None), None);
     assert_eq!(
-        app.poll_timeout(now, now + Duration::from_millis(40)),
-        Duration::from_millis(40)
+        app.next_timeout(now, Some(far), None),
+        Some(Duration::from_secs(30))
+    );
+    assert_eq!(
+        app.next_timeout(now, Some(far), Some(now + Duration::from_millis(40))),
+        Some(Duration::from_millis(40))
+    );
+
+    // Outstanding background fetches wake event_rx directly and must not shorten the timeout.
+    app.in_flight = 3;
+    assert_eq!(
+        app.next_timeout(now, Some(far), None),
+        Some(Duration::from_secs(30))
     );
 
     app.preview_pending_since = Some(now - Duration::from_millis(100));
     assert_eq!(
-        app.poll_timeout(now, far),
-        PREVIEW_DEBOUNCE - Duration::from_millis(100)
+        app.next_timeout(now, Some(far), None),
+        Some(PREVIEW_DEBOUNCE - Duration::from_millis(100))
     );
 
-    // An overdue deadline must not spin with a zero timeout.
     app.preview_pending_since = Some(now - PREVIEW_DEBOUNCE * 2);
-    assert_eq!(app.poll_timeout(now, far), RESULT_POLL);
+    assert_eq!(app.next_timeout(now, Some(far), None), Some(Duration::ZERO));
 }
 
 #[test]
-fn poll_timeout_checks_often_while_results_are_outstanding() {
-    let mut app = App::new(&test_ctx());
-    let now = Instant::now();
-    let far = now + Duration::from_secs(5);
-    app.in_flight = 1;
-    assert_eq!(app.poll_timeout(now, far), RESULT_POLL);
-    app.in_flight = 0;
-    assert_eq!(app.poll_timeout(now, far), TICK);
-}
-
-#[test]
-fn drained_results_settle_the_in_flight_count() {
+fn worker_results_and_store_updates_wake_event_rx_immediately() {
     let mut app = App::new(&test_ctx());
     app.spawn(Fetch::Transcript {
         source: transcript::Source {
@@ -2005,10 +2004,19 @@ fn drained_results_settle_the_in_flight_count() {
         generation: 0,
     });
     assert_eq!(app.in_flight, 1);
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while app.in_flight > 0 && Instant::now() < deadline {
-        thread::sleep(RESULT_POLL);
-        app.drain_fetched();
-    }
+
+    let event = app
+        .event_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("worker result should wake event_rx");
+    app.apply_non_terminal_event(event);
     assert_eq!(app.in_flight, 0);
+
+    app.event_tx.send(UiEvent::StoreChanged).unwrap();
+    let event = app
+        .event_rx
+        .recv_timeout(Duration::from_secs(1))
+        .expect("store update should wake event_rx");
+    app.apply_non_terminal_event(event);
+    assert!(app.dirty);
 }

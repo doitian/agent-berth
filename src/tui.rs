@@ -1,8 +1,10 @@
 use std::collections::HashMap;
 use std::io::{self, Stdout};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver, Sender};
-use std::thread;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use ansi_to_tui::IntoText;
@@ -23,6 +25,7 @@ use crate::duration::{format_duration, parse_duration};
 use crate::host::{self, Host};
 use crate::hubs::tmux::resolve_session_pane;
 use crate::hubs::{self, Hub, Preview};
+use crate::ipc::{self, WatchClient, WatchEvent};
 use crate::paths::{Context, LabelRoots};
 use crate::providers::{self, logo};
 use crate::status::{AgentStatus, Source};
@@ -30,12 +33,12 @@ use crate::store::ListedSession;
 use crate::tmux::{self, Pane};
 use crate::{db, git, list, pick, process, resume, transcript};
 
-const TICK: Duration = Duration::from_millis(200);
 const REFRESH: Duration = Duration::from_secs(1);
+const IDLE_REFRESH: Duration = Duration::from_secs(30);
 const PREVIEW_DEBOUNCE: Duration = Duration::from_millis(150);
-/// Worker results cannot wake the terminal poll, so the loop checks for them
-/// this often while any are outstanding.
-const RESULT_POLL: Duration = Duration::from_millis(10);
+const WATCH_SLICE: Duration = Duration::from_secs(30);
+const WATCH_RECONNECT_INITIAL: Duration = Duration::from_millis(250);
+const WATCH_RECONNECT_MAX: Duration = Duration::from_secs(2);
 const DEFAULT_IDLE: Duration = Duration::from_secs(20 * 60);
 const CACHE_CAP: usize = 64;
 
@@ -254,7 +257,14 @@ enum Fetched {
     },
 }
 
-fn spawn_fetch(tx: &Sender<Fetched>, fetch: Fetch) {
+enum UiEvent {
+    Terminal(io::Result<Event>),
+    Fetched(Fetched),
+    StoreChanged,
+    WatchState(bool),
+}
+
+fn spawn_fetch(tx: &Sender<UiEvent>, fetch: Fetch) {
     let tx = tx.clone();
     thread::spawn(move || {
         let fetched = match fetch {
@@ -321,7 +331,116 @@ fn spawn_fetch(tx: &Sender<Fetched>, fetch: Fetch) {
                 }
             }
         };
-        let _ = tx.send(fetched);
+        let _ = tx.send(UiEvent::Fetched(fetched));
+    });
+}
+
+/// Reads terminal events on a dedicated thread and parks after each event
+/// until the UI thread finishes handling it, so foreground effects (`attach`,
+/// `lazygit`) never race with `crossterm::event::read`.
+struct TerminalReader {
+    ready_tx: Option<SyncSender<()>>,
+    parked: bool,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl TerminalReader {
+    fn spawn(ui_tx: Sender<UiEvent>) -> Self {
+        let (ready_tx, ready_rx) = mpsc::sync_channel::<()>(0);
+        let thread = thread::spawn(move || {
+            loop {
+                let ev = event::read();
+                let is_err = ev.is_err();
+                if ui_tx.send(UiEvent::Terminal(ev)).is_err() || is_err {
+                    break;
+                }
+                if ready_rx.recv().is_err() {
+                    break;
+                }
+            }
+        });
+        Self {
+            ready_tx: Some(ready_tx),
+            parked: false,
+            thread: Some(thread),
+        }
+    }
+
+    fn note_received(&mut self) {
+        self.parked = true;
+    }
+
+    fn resume_reading(&mut self) {
+        if self.parked {
+            self.parked = false;
+            if let Some(tx) = &self.ready_tx {
+                let _ = tx.send(());
+            }
+        }
+    }
+
+    fn shutdown(mut self) {
+        self.ready_tx = None;
+        if self.parked
+            && let Some(thread) = self.thread.take()
+        {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn spawn_watch_subscriber(ctx: Context, ui_tx: Sender<UiEvent>, stop: Arc<AtomicBool>) {
+    thread::spawn(move || {
+        let mut backoff = WATCH_RECONNECT_INITIAL;
+        let mut connected = false;
+        while !stop.load(Ordering::Acquire) {
+            let Ok(mut client) = WatchClient::connect(&ctx, ipc::DEFAULT_TIMEOUT) else {
+                if connected {
+                    connected = false;
+                    if ui_tx.send(UiEvent::WatchState(false)).is_err() {
+                        return;
+                    }
+                }
+                thread::sleep(backoff);
+                backoff = backoff.saturating_mul(2).min(WATCH_RECONNECT_MAX);
+                continue;
+            };
+            backoff = WATCH_RECONNECT_INITIAL;
+            let mut seq = match client.watch(None, Duration::ZERO) {
+                Ok(WatchEvent::Changed(seq) | WatchEvent::Timeout(seq)) => seq,
+                Err(_) => continue,
+            };
+            if !connected {
+                connected = true;
+                if ui_tx.send(UiEvent::WatchState(true)).is_err() {
+                    return;
+                }
+                // Catch any update that happened while disconnected.
+                if ui_tx.send(UiEvent::StoreChanged).is_err() {
+                    return;
+                }
+            }
+            while !stop.load(Ordering::Acquire) {
+                match client.watch(Some(seq), WATCH_SLICE) {
+                    Ok(WatchEvent::Changed(new_seq)) => {
+                        seq = new_seq;
+                        if ui_tx.send(UiEvent::StoreChanged).is_err() {
+                            return;
+                        }
+                    }
+                    Ok(WatchEvent::Timeout(cur_seq)) => {
+                        seq = cur_seq;
+                    }
+                    Err(_) => {
+                        connected = false;
+                        if ui_tx.send(UiEvent::WatchState(false)).is_err() {
+                            return;
+                        }
+                        break;
+                    }
+                }
+            }
+        }
     });
 }
 
@@ -364,8 +483,9 @@ struct App {
     message: Option<String>,
     dirty: bool,
     needs_redraw: bool,
-    fetch_tx: Sender<Fetched>,
-    fetch_rx: Receiver<Fetched>,
+    watch_connected: bool,
+    event_tx: Sender<UiEvent>,
+    event_rx: Receiver<UiEvent>,
     /// Spawned fetches whose result has not been drained yet.
     in_flight: usize,
     refresh_generation: u64,
@@ -378,7 +498,7 @@ struct App {
 
 impl App {
     fn new(ctx: &Context) -> Self {
-        let (fetch_tx, fetch_rx) = mpsc::channel();
+        let (event_tx, event_rx) = mpsc::channel();
         Self {
             view: View::Active,
             sort: Sort::Created,
@@ -417,8 +537,9 @@ impl App {
             message: None,
             dirty: false,
             needs_redraw: true,
-            fetch_tx,
-            fetch_rx,
+            watch_connected: false,
+            event_tx,
+            event_rx,
             in_flight: 0,
             refresh_generation: 0,
             preview_generation: 0,
@@ -444,7 +565,7 @@ impl App {
 
     fn spawn(&mut self, fetch: Fetch) {
         self.in_flight += 1;
-        spawn_fetch(&self.fetch_tx, fetch);
+        spawn_fetch(&self.event_tx, fetch);
     }
 
     fn refresh(&mut self) {
@@ -461,28 +582,55 @@ impl App {
         })));
     }
 
-    fn drain_fetched(&mut self) {
-        while let Ok(fetched) = self.fetch_rx.try_recv() {
-            self.in_flight = self.in_flight.saturating_sub(1);
-            self.handle_fetched(fetched);
+    fn apply_non_terminal_event(&mut self, event: UiEvent) -> Option<io::Result<Event>> {
+        match event {
+            UiEvent::Terminal(ev) => Some(ev),
+            UiEvent::Fetched(fetched) => {
+                self.in_flight = self.in_flight.saturating_sub(1);
+                self.handle_fetched(fetched);
+                None
+            }
+            UiEvent::StoreChanged => {
+                self.dirty = true;
+                None
+            }
+            UiEvent::WatchState(connected) => {
+                self.watch_connected = connected;
+                None
+            }
         }
     }
 
-    /// How long the loop may block on terminal input: until the next
-    /// debounce or refresh falls due, and only briefly while worker results
-    /// are outstanding.
-    fn poll_timeout(&self, now: Instant, next_refresh: Instant) -> Duration {
-        if self.in_flight > 0 {
-            return RESULT_POLL;
-        }
-        let deadline = [self.preview_pending_since, self.git_pending_since]
-            .into_iter()
-            .flatten()
-            .map(|since| since + PREVIEW_DEBOUNCE)
-            .fold(next_refresh, Instant::min);
-        deadline
-            .saturating_duration_since(now)
-            .clamp(RESULT_POLL, TICK)
+    /// How long the UI loop may block waiting on `event_rx`: until the earliest
+    /// pending debounce, live preview, or housekeeping refresh deadline.
+    /// Background fetches wake `event_rx` directly, so `in_flight` never
+    /// forces short polling.
+    fn next_timeout(
+        &self,
+        now: Instant,
+        next_refresh: Option<Instant>,
+        next_live_preview: Option<Instant>,
+    ) -> Option<Duration> {
+        let deadline = [
+            self.preview_pending_since
+                .map(|since| since + PREVIEW_DEBOUNCE),
+            self.git_pending_since.map(|since| since + PREVIEW_DEBOUNCE),
+            next_refresh,
+            next_live_preview,
+        ]
+        .into_iter()
+        .flatten()
+        .min()?;
+        Some(deadline.saturating_duration_since(now))
+    }
+
+    fn needs_live_preview_tick(&self) -> bool {
+        self.has_preview()
+            && self
+                .selected_session()
+                .is_some_and(|session| session.status.is_busy())
+            && self.preview_in_flight.is_none()
+            && self.preview_pending_since.is_none()
     }
 
     fn handle_fetched(&mut self, fetched: Fetched) {
@@ -1271,61 +1419,25 @@ pub fn run_tmux(ctx: &Context) -> Result<()> {
 pub fn run(ctx: &Context) -> Result<()> {
     let mut guard = TerminalGuard::enter()?;
     let mut app = App::new(ctx);
+    let stop_watch = Arc::new(AtomicBool::new(false));
+    spawn_watch_subscriber(ctx.clone(), app.event_tx.clone(), stop_watch.clone());
+    let mut terminal_reader = TerminalReader::spawn(app.event_tx.clone());
     app.refresh();
     let mut last_refresh = Instant::now();
+    let mut last_live_preview = Instant::now();
     loop {
-        if last_refresh.elapsed() >= REFRESH {
+        let refresh_interval = if app.watch_connected {
+            IDLE_REFRESH
+        } else {
+            REFRESH
+        };
+        if last_refresh.elapsed() >= refresh_interval {
             app.refresh();
             last_refresh = Instant::now();
         }
-        app.drain_fetched();
-        if app.needs_redraw {
-            guard.terminal.draw(|frame| render(frame, &app))?;
-            app.needs_redraw = false;
-        }
-        let timeout = app.poll_timeout(Instant::now(), last_refresh + REFRESH);
-        if event::poll(timeout).context("poll terminal events")? {
-            match event::read().context("read terminal event")? {
-                Event::Key(key) => match app.handle_key(key) {
-                    Effect::None => {}
-                    Effect::Quit => break,
-                    Effect::Focus { session, hub } if hub.focus_in_foreground(&session) => {
-                        let keeps_terminal = hub.focus_keeps_terminal();
-                        attach_effect(&mut guard, &mut app, keeps_terminal, || {
-                            providers::focus(ctx, hub.as_ref(), &session)
-                        });
-                    }
-                    Effect::Focus { session, hub } => app.spawn(Fetch::Focus {
-                        ctx: Box::new(ctx.clone()),
-                        session,
-                        hub,
-                    }),
-                    Effect::Resume(session) => match resume_session(ctx, &session) {
-                        Ok(pane) => {
-                            let keeps_terminal = pane.host == Host::Tmux && tmux::should_switch();
-                            attach_effect(&mut guard, &mut app, keeps_terminal, || {
-                                host::attach(&pane)
-                            })
-                        }
-                        Err(err) => app.message = Some(format!("{err:#}")),
-                    },
-                    Effect::Remove(session) => remove_effect(&mut app, ctx, &session),
-                    Effect::Memo(session, memo) => memo_effect(&mut app, ctx, &session, &memo),
-                    Effect::Send(session, message) => app.spawn(Fetch::Send {
-                        session: Box::new(session),
-                        message,
-                    }),
-                    Effect::Lazygit(cwd) => lazygit_effect(&mut guard, &mut app, &cwd),
-                    Effect::Browse(cwd, target) => browse_effect(&mut app, &cwd, target),
-                },
-                Event::Resize(..) => app.needs_redraw = true,
-                _ => {}
-            }
-        }
-        if app.dirty {
-            app.refresh();
-            app.dirty = false;
-            last_refresh = Instant::now();
+        if app.needs_live_preview_tick() && last_live_preview.elapsed() >= REFRESH {
+            app.preview_pending_since = Some(Instant::now());
+            last_live_preview = Instant::now();
         }
         app.request_preview();
         if app
@@ -1334,7 +1446,114 @@ pub fn run(ctx: &Context) -> Result<()> {
         {
             app.request_git();
         }
+        if app.needs_redraw {
+            guard.terminal.draw(|frame| render(frame, &app))?;
+            app.needs_redraw = false;
+        }
+
+        let now = Instant::now();
+        let next_refresh = Some(last_refresh + refresh_interval);
+        let next_live_preview = app
+            .needs_live_preview_tick()
+            .then_some(last_live_preview + REFRESH);
+        let first = match app.next_timeout(now, next_refresh, next_live_preview) {
+            Some(timeout) => match app.event_rx.recv_timeout(timeout) {
+                Ok(ev) => Some(ev),
+                Err(RecvTimeoutError::Timeout) => None,
+                Err(RecvTimeoutError::Disconnected) => break,
+            },
+            None => match app.event_rx.recv() {
+                Ok(ev) => Some(ev),
+                Err(_) => break,
+            },
+        };
+
+        let mut pending_terminal = first.and_then(|ev| app.apply_non_terminal_event(ev));
+        while let Ok(ev) = app.event_rx.try_recv() {
+            if let Some(term) = app.apply_non_terminal_event(ev) {
+                pending_terminal = Some(term);
+            }
+        }
+
+        if let Some(term_res) = pending_terminal {
+            terminal_reader.note_received();
+            let ev = term_res.context("read terminal event")?;
+            let quit = match ev {
+                Event::Key(key) => match app.handle_key(key) {
+                    Effect::None => false,
+                    Effect::Quit => true,
+                    Effect::Focus { session, hub } if hub.focus_in_foreground(&session) => {
+                        let keeps_terminal = hub.focus_keeps_terminal();
+                        attach_effect(&mut guard, &mut app, keeps_terminal, || {
+                            providers::focus(ctx, hub.as_ref(), &session)
+                        });
+                        false
+                    }
+                    Effect::Focus { session, hub } => {
+                        app.spawn(Fetch::Focus {
+                            ctx: Box::new(ctx.clone()),
+                            session,
+                            hub,
+                        });
+                        false
+                    }
+                    Effect::Resume(session) => {
+                        match resume_session(ctx, &session) {
+                            Ok(pane) => {
+                                let keeps_terminal =
+                                    pane.host == Host::Tmux && tmux::should_switch();
+                                attach_effect(&mut guard, &mut app, keeps_terminal, || {
+                                    host::attach(&pane)
+                                })
+                            }
+                            Err(err) => app.message = Some(format!("{err:#}")),
+                        }
+                        false
+                    }
+                    Effect::Remove(session) => {
+                        remove_effect(&mut app, ctx, &session);
+                        false
+                    }
+                    Effect::Memo(session, memo) => {
+                        memo_effect(&mut app, ctx, &session, &memo);
+                        false
+                    }
+                    Effect::Send(session, message) => {
+                        app.spawn(Fetch::Send {
+                            session: Box::new(session),
+                            message,
+                        });
+                        false
+                    }
+                    Effect::Lazygit(cwd) => {
+                        lazygit_effect(&mut guard, &mut app, &cwd);
+                        false
+                    }
+                    Effect::Browse(cwd, target) => {
+                        browse_effect(&mut app, &cwd, target);
+                        false
+                    }
+                },
+                Event::Resize(..) => {
+                    app.needs_redraw = true;
+                    false
+                }
+                _ => false,
+            };
+            if quit {
+                break;
+            }
+            terminal_reader.resume_reading();
+        }
+
+        if app.dirty {
+            app.refresh();
+            app.dirty = false;
+            last_refresh = Instant::now();
+        }
     }
+    stop_watch.store(true, Ordering::Release);
+    terminal_reader.shutdown();
     Ok(())
 }
 
