@@ -720,16 +720,15 @@ impl Transport {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixListener;
     use tempfile::tempdir;
 
-    #[cfg(unix)]
     #[test]
     fn send_timeout_expires_when_server_accepts_but_never_replies() {
-        use std::os::unix::net::UnixListener;
-
         let root = tempdir().unwrap();
         let ctx = AppContext::for_test(root.path(), &root.path().join("agent-berth"));
         std::fs::create_dir_all(ctx.socket_path().parent().unwrap()).unwrap();
@@ -744,12 +743,8 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
     #[test]
     fn client_rejects_oversized_response_without_newline() {
-        use std::io::{Read, Write};
-        use std::os::unix::net::UnixListener;
-
         let root = tempdir().unwrap();
         let ctx = AppContext::for_test(root.path(), &root.path().join("agent-berth"));
         std::fs::create_dir_all(ctx.socket_path().parent().unwrap()).unwrap();

@@ -80,9 +80,14 @@ struct PersistDone {
 #[derive(Clone)]
 pub(crate) struct DbWriterHandle {
     tx: mpsc::Sender<DbCmd>,
+    dirty: Arc<AtomicBool>,
 }
 
 impl DbWriterHandle {
+    pub(crate) fn is_dirty(&self) -> bool {
+        self.dirty.load(Ordering::Acquire)
+    }
+
     pub(crate) fn submit_detached(&self, write: DbWrite) {
         if write.is_empty() {
             return;
@@ -105,18 +110,39 @@ impl DbWriterHandle {
 
 struct DbWriter {
     tx: mpsc::Sender<DbCmd>,
+    dirty: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl DbWriter {
     fn spawn(db: Arc<Database>, wake: WakeHandle) -> (Self, mpsc::Receiver<PersistDone>) {
+        Self::spawn_with_committer(wake, move |write| db::commit_write(&db, write))
+    }
+
+    fn spawn_with_committer(
+        wake: WakeHandle,
+        mut commit: impl FnMut(&DbWrite) -> Result<()> + Send + 'static,
+    ) -> (Self, mpsc::Receiver<PersistDone>) {
         let (tx, rx) = mpsc::channel::<DbCmd>();
         let (done_tx, done_rx) = mpsc::channel::<PersistDone>();
+        let dirty = Arc::new(AtomicBool::new(false));
+        let worker_dirty = dirty.clone();
         let thread = thread::spawn(move || {
             while let Ok(cmd) = rx.recv() {
                 match cmd {
                     DbCmd::Write { write, conn_id } => {
-                        let result = db::commit_write(&db, &write);
+                        let is_full = matches!(write, DbWrite::Full(_));
+                        let result = commit(&write);
+                        match &result {
+                            Ok(()) => {
+                                if is_full {
+                                    worker_dirty.store(false, Ordering::Release);
+                                }
+                            }
+                            Err(_) => {
+                                worker_dirty.store(true, Ordering::Release);
+                            }
+                        }
                         if let Some(conn_id) = conn_id {
                             let _ = done_tx.send(PersistDone { conn_id, result });
                             wake.wake();
@@ -131,6 +157,7 @@ impl DbWriter {
         (
             Self {
                 tx,
+                dirty,
                 thread: Some(thread),
             },
             done_rx,
@@ -140,6 +167,7 @@ impl DbWriter {
     fn handle(&self) -> DbWriterHandle {
         DbWriterHandle {
             tx: self.tx.clone(),
+            dirty: self.dirty.clone(),
         }
     }
 
@@ -310,37 +338,36 @@ impl ServerCore {
                 payload,
                 persistent,
             } => {
-                let write = {
-                    let Ok(mut store) = self.state.write() else {
-                        return DispatchOutcome::Reply(Response::error("store lock poisoned"));
-                    };
-                    if self.shutdown.load(Ordering::Acquire) {
-                        return DispatchOutcome::Reply(Response::error("server shutting down"));
+                let Ok(mut store) = self.state.write() else {
+                    return DispatchOutcome::Reply(Response::error("store lock poisoned"));
+                };
+                if self.shutdown.load(Ordering::Acquire) {
+                    return DispatchOutcome::Reply(Response::error("server shutting down"));
+                }
+                let change = match store.update(&provider, payload) {
+                    Ok(change) => change,
+                    Err(err) => {
+                        return DispatchOutcome::Reply(Response::error(err.to_string()));
                     }
-                    let change = match store.update(&provider, payload) {
-                        Ok(change) => change,
-                        Err(err) => {
-                            return DispatchOutcome::Reply(Response::error(err.to_string()));
-                        }
-                    };
-                    if persistent && let Change::Snapshot(ref delta) = change {
-                        store.mark_connected(&delta.provider, &delta.instance, conn_id);
-                        *has_persistent = true;
-                    }
-                    if change.is_hooks()
-                        && let Some(notifier) = &self.notifier
-                    {
-                        notifier.schedule_reconcile(&provider);
-                    }
-                    if !change.has_persistent_changes() {
-                        return DispatchOutcome::Reply(Response::ok());
-                    }
-                    store.heartbeat();
-                    if watcher::maybe_prune(&mut store, &self.last_prune) {
-                        DbWrite::Full(Box::new(db::snapshot_all(&store)))
-                    } else {
-                        DbWrite::batch(db::batch_for_change(&store, &change))
-                    }
+                };
+                if persistent && let Change::Snapshot(ref delta) = change {
+                    store.mark_connected(&delta.provider, &delta.instance, conn_id);
+                    *has_persistent = true;
+                }
+                if change.is_hooks()
+                    && let Some(notifier) = &self.notifier
+                {
+                    notifier.schedule_reconcile(&provider);
+                }
+                let dirty = self.db_writer.is_dirty();
+                if !change.has_persistent_changes() && !dirty {
+                    return DispatchOutcome::Reply(Response::ok());
+                }
+                store.heartbeat();
+                let write = if dirty || watcher::maybe_prune(&mut store, &self.last_prune) {
+                    DbWrite::Full(Box::new(db::snapshot_all(&store)))
+                } else {
+                    DbWrite::batch(db::batch_for_change(&store, &change))
                 };
                 if self.db_writer.submit_with_reply(write, conn_id) {
                     DispatchOutcome::PendingPersist
@@ -401,18 +428,20 @@ impl ServerCore {
                 session_id,
                 manual,
             } => {
-                let write = {
-                    let Ok(mut store) = self.state.write() else {
-                        return DispatchOutcome::Reply(Response::error("store lock poisoned"));
-                    };
-                    if self.shutdown.load(Ordering::Acquire) {
-                        return DispatchOutcome::Reply(Response::error("server shutting down"));
-                    }
-                    let removed_at = if manual {
-                        store.mark_removed(&provider, &session_id)
-                    } else {
-                        store.mark_resumed(&provider, &session_id)
-                    };
+                let Ok(mut store) = self.state.write() else {
+                    return DispatchOutcome::Reply(Response::error("store lock poisoned"));
+                };
+                if self.shutdown.load(Ordering::Acquire) {
+                    return DispatchOutcome::Reply(Response::error("server shutting down"));
+                }
+                let removed_at = if manual {
+                    store.mark_removed(&provider, &session_id)
+                } else {
+                    store.mark_resumed(&provider, &session_id)
+                };
+                let write = if self.db_writer.is_dirty() {
+                    DbWrite::Full(Box::new(db::snapshot_all(&store)))
+                } else {
                     DbWrite::batch(db::batch_for_removal(&provider, &session_id, removed_at))
                 };
                 if self.db_writer.submit_with_reply(write, conn_id) {
@@ -426,16 +455,20 @@ impl ServerCore {
                 session_id,
                 memo,
             } => {
-                let write = {
-                    let Ok(mut store) = self.state.write() else {
-                        return DispatchOutcome::Reply(Response::error("store lock poisoned"));
-                    };
-                    if self.shutdown.load(Ordering::Acquire) {
-                        return DispatchOutcome::Reply(Response::error("server shutting down"));
-                    }
-                    if !store.set_memo(&provider, &session_id, &memo) {
-                        return DispatchOutcome::Reply(Response::ok());
-                    }
+                let Ok(mut store) = self.state.write() else {
+                    return DispatchOutcome::Reply(Response::error("store lock poisoned"));
+                };
+                if self.shutdown.load(Ordering::Acquire) {
+                    return DispatchOutcome::Reply(Response::error("server shutting down"));
+                }
+                let changed = store.set_memo(&provider, &session_id, &memo);
+                let dirty = self.db_writer.is_dirty();
+                if !changed && !dirty {
+                    return DispatchOutcome::Reply(Response::ok());
+                }
+                let write = if dirty {
+                    DbWrite::Full(Box::new(db::snapshot_all(&store)))
+                } else {
                     DbWrite::batch(db::batch_for_memo(&provider, &session_id, &memo))
                 };
                 if self.db_writer.submit_with_reply(write, conn_id) {
@@ -451,7 +484,7 @@ impl ServerCore {
         if !has_persistent || self.shutdown.load(Ordering::Acquire) {
             return;
         }
-        let write = {
+        {
             let Ok(mut store) = self.state.write() else {
                 return;
             };
@@ -463,9 +496,13 @@ impl ServerCore {
                 return;
             }
             store.heartbeat();
-            DbWrite::batch(db::batch_for_snapshots(&store, &exited))
-        };
-        self.db_writer.submit_detached(write);
+            let write = if self.db_writer.is_dirty() {
+                DbWrite::Full(Box::new(db::snapshot_all(&store)))
+            } else {
+                DbWrite::batch(db::batch_for_snapshots(&store, &exited))
+            };
+            self.db_writer.submit_detached(write);
+        }
         self.wake.wake();
     }
 }
@@ -532,7 +569,12 @@ fn serve(ctx: &AppContext) -> Result<()> {
     drop(watcher_handle);
     if let Ok(mut store) = state.write() {
         store.heartbeat();
-        db_handle.submit_detached(DbWrite::batch(db::batch_for_heartbeats(&store)));
+        let write = if db_handle.is_dirty() {
+            DbWrite::Full(Box::new(db::snapshot_all(&store)))
+        } else {
+            DbWrite::batch(db::batch_for_heartbeats(&store))
+        };
+        db_handle.submit_detached(write);
     }
     db_writer.shutdown();
     cleanup(ctx);
@@ -574,6 +616,13 @@ mod unix_reactor {
     }
 
     impl WakeHandle {
+        #[cfg(test)]
+        pub(super) fn noop_for_test() -> Self {
+            Self {
+                fd: Arc::new(AtomicI32::new(-1)),
+            }
+        }
+
         pub(crate) fn wake(&self) {
             let fd = self.fd.load(Ordering::Acquire);
             if fd >= 0 {
@@ -1174,6 +1223,13 @@ mod win_reactor {
     }
 
     impl WakeHandle {
+        #[cfg(test)]
+        pub(super) fn noop_for_test() -> Self {
+            Self {
+                iocp: Arc::new(AtomicUsize::new(0)),
+            }
+        }
+
         pub(crate) fn wake(&self) {
             let raw = self.iocp.load(Ordering::Acquire);
             if raw != 0 {
@@ -1905,5 +1961,109 @@ mod tests {
             ),
             Some(watch_end)
         );
+    }
+
+    #[test]
+    fn failed_commit_marks_db_dirty_and_retry_persists_full_snapshot() {
+        use std::sync::atomic::AtomicUsize;
+        use tempfile::tempdir;
+
+        let root = tempdir().unwrap();
+        let ctx = AppContext::for_test(root.path(), &root.path().join("agent-berth"));
+        let db = Arc::new(db::open(&ctx).unwrap());
+        let state = Arc::new(RwLock::new(Store::default()));
+        let wake = WakeHandle::noop_for_test();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let commit_db = db.clone();
+        let commit_attempts = attempts.clone();
+        let (db_writer, done_rx) = DbWriter::spawn_with_committer(wake.clone(), move |write| {
+            let n = commit_attempts.fetch_add(1, Ordering::SeqCst);
+            if n == 0 || n == 2 {
+                anyhow::bail!("simulated disk full");
+            }
+            db::commit_write(&commit_db, write)
+        });
+        let core = ServerCore {
+            ctx: ctx.clone(),
+            state: state.clone(),
+            db_writer: db_writer.handle(),
+            wake,
+            fallback: Arc::new(WatchFallback::default()),
+            notifier: None,
+            shutdown: Arc::new(AtomicBool::new(false)),
+            last_prune: Arc::new(Mutex::new(Instant::now())),
+        };
+
+        // 1) Notify fails on attempt 0; retry with no-op PreToolUse must still commit Full.
+        let mut persistent = false;
+        let notify = Request::Notify {
+            provider: "claude".into(),
+            payload: serde_json::json!({
+                "session_id": "s1",
+                "hook_event_name": "UserPromptSubmit",
+                "cwd": "/work"
+            }),
+            persistent: false,
+        };
+        assert!(matches!(
+            core.dispatch(notify, 1, &mut persistent),
+            DispatchOutcome::PendingPersist
+        ));
+        let first = done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(first.result.is_err());
+        assert!(core.db_writer.is_dirty());
+
+        let retry_notify = Request::Notify {
+            provider: "claude".into(),
+            payload: serde_json::json!({
+                "session_id": "s1",
+                "hook_event_name": "PreToolUse",
+                "cwd": "/work"
+            }),
+            persistent: false,
+        };
+        assert!(matches!(
+            core.dispatch(retry_notify, 2, &mut persistent),
+            DispatchOutcome::PendingPersist
+        ));
+        let second = done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(second.result.is_ok());
+        assert!(!core.db_writer.is_dirty());
+        assert!(db::load(&db).unwrap().hooks["claude"].contains_key("s1"));
+
+        // 2) Memo fails on attempt 2; identical retry must repair via Full commit.
+        let memo = Request::Memo {
+            provider: "claude".into(),
+            session_id: "s1".into(),
+            memo: "must survive".into(),
+        };
+        assert!(matches!(
+            core.dispatch(memo.clone(), 3, &mut persistent),
+            DispatchOutcome::PendingPersist
+        ));
+        let third = done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(third.result.is_err());
+        assert!(core.db_writer.is_dirty());
+
+        assert!(matches!(
+            core.dispatch(memo.clone(), 4, &mut persistent),
+            DispatchOutcome::PendingPersist
+        ));
+        let fourth = done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(fourth.result.is_ok());
+        assert!(!core.db_writer.is_dirty());
+        assert_eq!(
+            db::load(&db).unwrap().memo("claude", "s1"),
+            Some("must survive")
+        );
+
+        // 3) Once clean, identical memo takes the no-op shortcut with zero DB writes.
+        assert!(matches!(
+            core.dispatch(memo, 5, &mut persistent),
+            DispatchOutcome::Reply(Response::Ok { .. })
+        ));
+        assert_eq!(attempts.load(Ordering::SeqCst), 4);
+
+        db_writer.shutdown();
     }
 }

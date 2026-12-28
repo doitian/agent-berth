@@ -862,17 +862,18 @@ pub fn refresh_for_query(
             })
             .unwrap_or(false);
         if needs_titles && !shutdown.load(Ordering::Acquire) {
-            let write = state.write().ok().and_then(|mut store| {
-                if shutdown.load(Ordering::Acquire) {
-                    return None;
-                }
-                let change = store.apply_hooks_discovery("codex", |bucket| {
+            let mut changed = false;
+            if let Ok(mut store) = state.write()
+                && !shutdown.load(Ordering::Acquire)
+                && let Some(change) = store.apply_hooks_discovery("codex", |bucket| {
                     providers::codex::refresh_titles(ctx, bucket)
-                })?;
-                Some(build_discovered_write(&mut store, &change, last_prune))
-            });
-            if let Some(write) = write {
+                })
+            {
+                let write = build_discovered_write(&mut store, &change, db_writer, last_prune);
                 db_writer.submit_detached(write);
+                changed = true;
+            }
+            if changed {
                 wake.wake();
             }
         }
@@ -904,7 +905,7 @@ fn run_codex_discover(
     let Some(discovery) = providers::lookup("codex").and_then(|p| p.discovery()) else {
         return;
     };
-    let write = {
+    {
         let Ok(mut store) = state.write() else {
             return;
         };
@@ -916,9 +917,9 @@ fn run_codex_discover(
         else {
             return;
         };
-        build_discovered_write(&mut store, &change, last_prune)
-    };
-    db_writer.submit_detached(write);
+        let write = build_discovered_write(&mut store, &change, db_writer, last_prune);
+        db_writer.submit_detached(write);
+    }
     wake.wake();
 }
 
@@ -930,7 +931,7 @@ fn run_claude_archive_reconcile(
     shutdown: &AtomicBool,
     last_prune: &Mutex<Instant>,
 ) {
-    let write = {
+    {
         let Ok(mut store) = state.write() else {
             return;
         };
@@ -942,9 +943,9 @@ fn run_claude_archive_reconcile(
         }) else {
             return;
         };
-        build_discovered_write(&mut store, &change, last_prune)
-    };
-    db_writer.submit_detached(write);
+        let write = build_discovered_write(&mut store, &change, db_writer, last_prune);
+        db_writer.submit_detached(write);
+    }
     wake.wake();
 }
 
@@ -957,7 +958,7 @@ fn apply_claude_snapshot(
     shutdown: &AtomicBool,
     last_prune: &Mutex<Instant>,
 ) {
-    let write = {
+    {
         let Ok(mut store) = state.write() else {
             return;
         };
@@ -969,18 +970,19 @@ fn apply_claude_snapshot(
         }) else {
             return;
         };
-        build_discovered_write(&mut store, &change, last_prune)
-    };
-    db_writer.submit_detached(write);
+        let write = build_discovered_write(&mut store, &change, db_writer, last_prune);
+        db_writer.submit_detached(write);
+    }
     wake.wake();
 }
 
 fn build_discovered_write(
     store: &mut Store,
     change: &Change,
+    db_writer: &DbWriterHandle,
     last_prune: &Mutex<Instant>,
 ) -> DbWrite {
-    if maybe_prune(store, last_prune) {
+    if db_writer.is_dirty() || maybe_prune(store, last_prune) {
         DbWrite::Full(Box::new(db::snapshot_all(store)))
     } else {
         DbWrite::batch(db::batch_for_change(store, change))

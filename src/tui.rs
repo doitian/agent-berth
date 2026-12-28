@@ -29,12 +29,13 @@ use crate::ipc::{self, WatchClient, WatchEvent};
 use crate::paths::{Context, LabelRoots};
 use crate::providers::{self, logo};
 use crate::status::{AgentStatus, Source};
-use crate::store::ListedSession;
+use crate::store::{ListedSession, SessionKind};
 use crate::tmux::{self, Pane};
 use crate::{db, git, list, pick, process, resume, transcript};
 
 const REFRESH: Duration = Duration::from_secs(1);
 const IDLE_REFRESH: Duration = Duration::from_secs(30);
+const LIVENESS_CHECK: Duration = Duration::from_secs(1);
 const PREVIEW_DEBOUNCE: Duration = Duration::from_millis(150);
 const WATCH_SLICE: Duration = Duration::from_secs(30);
 const WATCH_RECONNECT_INITIAL: Duration = Duration::from_millis(250);
@@ -389,7 +390,11 @@ impl TerminalReader {
     }
 }
 
-fn spawn_watch_subscriber(ctx: Context, ui_tx: Sender<UiEvent>, stop: Arc<AtomicBool>) {
+fn spawn_watch_subscriber(
+    ctx: Context,
+    ui_tx: Sender<UiEvent>,
+    stop: Arc<AtomicBool>,
+) -> JoinHandle<()> {
     thread::spawn(move || {
         let mut backoff = WATCH_RECONNECT_INITIAL;
         let mut connected = false;
@@ -401,14 +406,32 @@ fn spawn_watch_subscriber(ctx: Context, ui_tx: Sender<UiEvent>, stop: Arc<Atomic
                         return;
                     }
                 }
-                thread::sleep(backoff);
+                sleep_until_stopped(&stop, backoff);
                 backoff = backoff.saturating_mul(2).min(WATCH_RECONNECT_MAX);
                 continue;
             };
-            backoff = WATCH_RECONNECT_INITIAL;
             let mut seq = match client.watch(None, Duration::ZERO) {
-                Ok(WatchEvent::Changed(seq) | WatchEvent::Timeout(seq)) => seq,
-                Err(_) => continue,
+                Ok(WatchEvent::Changed(seq) | WatchEvent::Timeout(seq)) => {
+                    backoff = WATCH_RECONNECT_INITIAL;
+                    seq
+                }
+                Err(_) => {
+                    if connected {
+                        connected = false;
+                        if ui_tx.send(UiEvent::WatchState(false)).is_err() {
+                            return;
+                        }
+                    }
+                    // A live server that answers Ping but rejects Watch predates
+                    // Watch support; fall back permanently to periodic refresh
+                    // instead of spinning or flooding server.log.
+                    if ipc::ping(&ctx).is_ok() {
+                        return;
+                    }
+                    sleep_until_stopped(&stop, backoff);
+                    backoff = backoff.saturating_mul(2).min(WATCH_RECONNECT_MAX);
+                    continue;
+                }
             };
             if !connected {
                 connected = true;
@@ -441,7 +464,18 @@ fn spawn_watch_subscriber(ctx: Context, ui_tx: Sender<UiEvent>, stop: Arc<Atomic
                 }
             }
         }
-    });
+    })
+}
+
+fn sleep_until_stopped(stop: &AtomicBool, duration: Duration) {
+    let deadline = Instant::now() + duration;
+    while !stop.load(Ordering::Acquire) {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        thread::sleep(remaining.min(Duration::from_millis(50)));
+    }
 }
 
 struct App {
@@ -602,21 +636,29 @@ impl App {
     }
 
     /// How long the UI loop may block waiting on `event_rx`: until the earliest
-    /// pending debounce, live preview, or housekeeping refresh deadline.
-    /// Background fetches wake `event_rx` directly, so `in_flight` never
-    /// forces short polling.
+    /// pending debounce, live preview, local liveness, or housekeeping refresh
+    /// deadline. Background fetches wake `event_rx` directly, so `in_flight`
+    /// never forces short polling, and an overdue preview mark while a preview
+    /// fetch is already in flight is omitted so the loop never spins at zero.
     fn next_timeout(
         &self,
         now: Instant,
         next_refresh: Option<Instant>,
         next_live_preview: Option<Instant>,
+        next_liveness: Option<Instant>,
     ) -> Option<Duration> {
+        let preview_deadline = self
+            .preview_in_flight
+            .is_none()
+            .then_some(self.preview_pending_since)
+            .flatten()
+            .map(|since| since + PREVIEW_DEBOUNCE);
         let deadline = [
-            self.preview_pending_since
-                .map(|since| since + PREVIEW_DEBOUNCE),
+            preview_deadline,
             self.git_pending_since.map(|since| since + PREVIEW_DEBOUNCE),
             next_refresh,
             next_live_preview,
+            next_liveness,
         ]
         .into_iter()
         .flatten()
@@ -631,6 +673,26 @@ impl App {
                 .is_some_and(|session| session.status.is_busy())
             && self.preview_in_flight.is_none()
             && self.preview_pending_since.is_none()
+    }
+
+    /// True when the active list holds a session whose exit is not signaled
+    /// through the server (non-persistent CLI hook or non-persistent plugin),
+    /// so the UI should run a cheap local `is_active` check every second.
+    fn needs_local_liveness_check(&self) -> bool {
+        self.view == View::Active
+            && self.sessions.iter().any(|session| {
+                !session.connected
+                    && !(session.kind == SessionKind::Hook && session.source == Source::Desktop)
+                    && (session.pid.is_some() || session.kind == SessionKind::Plugin)
+            })
+    }
+
+    fn has_inactive_session(&self, now_ms: u64) -> bool {
+        self.view == View::Active
+            && self
+                .sessions
+                .iter()
+                .any(|session| !session.is_active(now_ms))
     }
 
     fn handle_fetched(&mut self, fetched: Fetched) {
@@ -1420,11 +1482,13 @@ pub fn run(ctx: &Context) -> Result<()> {
     let mut guard = TerminalGuard::enter()?;
     let mut app = App::new(ctx);
     let stop_watch = Arc::new(AtomicBool::new(false));
-    spawn_watch_subscriber(ctx.clone(), app.event_tx.clone(), stop_watch.clone());
+    let _watch_thread =
+        spawn_watch_subscriber(ctx.clone(), app.event_tx.clone(), stop_watch.clone());
     let mut terminal_reader = TerminalReader::spawn(app.event_tx.clone());
     app.refresh();
     let mut last_refresh = Instant::now();
     let mut last_live_preview = Instant::now();
+    let mut last_liveness_check = Instant::now();
     loop {
         let refresh_interval = if app.watch_connected {
             IDLE_REFRESH
@@ -1434,6 +1498,16 @@ pub fn run(ctx: &Context) -> Result<()> {
         if last_refresh.elapsed() >= refresh_interval {
             app.refresh();
             last_refresh = Instant::now();
+            last_liveness_check = last_refresh;
+        } else if app.watch_connected
+            && app.needs_local_liveness_check()
+            && last_liveness_check.elapsed() >= LIVENESS_CHECK
+        {
+            last_liveness_check = Instant::now();
+            if app.has_inactive_session(crate::store::now_ms()) {
+                app.refresh();
+                last_refresh = last_liveness_check;
+            }
         }
         if app.needs_live_preview_tick() && last_live_preview.elapsed() >= REFRESH {
             app.preview_pending_since = Some(Instant::now());
@@ -1456,7 +1530,9 @@ pub fn run(ctx: &Context) -> Result<()> {
         let next_live_preview = app
             .needs_live_preview_tick()
             .then_some(last_live_preview + REFRESH);
-        let first = match app.next_timeout(now, next_refresh, next_live_preview) {
+        let next_liveness = (app.watch_connected && app.needs_local_liveness_check())
+            .then_some(last_liveness_check + LIVENESS_CHECK);
+        let first = match app.next_timeout(now, next_refresh, next_live_preview, next_liveness) {
             Some(timeout) => match app.event_rx.recv_timeout(timeout) {
                 Ok(ev) => Some(ev),
                 Err(RecvTimeoutError::Timeout) => None,

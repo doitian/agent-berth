@@ -3894,3 +3894,35 @@ fn concurrent_queries_and_notify_burst_complete_cleanly() {
     }
     assert_eq!(sandbox.sessions(false).len(), 30);
 }
+
+#[test]
+fn oversized_hook_payload_still_updates_session_status() {
+    let mut sandbox = Sandbox::new();
+    sandbox.start();
+    let pid = std::process::id();
+    sandbox.hook("claude", "big-hook", "UserPromptSubmit", Some(pid));
+    sandbox.hook("claude", "big-hook", "PermissionRequest", Some(pid));
+    let sessions = sandbox.sessions(false);
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0]["status"], "waiting");
+
+    // A PostToolUse carrying > 1 MiB of tool_response/tool_input must be
+    // trimmed by `notify` and transition the session back to `running`.
+    let big = "x".repeat(1500 * 1024);
+    sandbox.notify(
+        "claude",
+        json!({
+            "session_id": "big-hook",
+            "hook_event_name": "PostToolUse",
+            "pid": pid,
+            "cwd": sandbox.project(),
+            "tool_name": "Read",
+            "tool_input": {"file_path": "/tmp/huge.bin", "blob": "y".repeat(256 * 1024)},
+            "tool_response": {"output": big}
+        }),
+    );
+
+    let sessions = sandbox.sessions(false);
+    assert_eq!(sessions.len(), 1, "{sessions:?}");
+    assert_eq!(sessions[0]["status"], "running", "{sessions:?}");
+}

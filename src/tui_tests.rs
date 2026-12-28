@@ -1962,31 +1962,126 @@ fn next_timeout_waits_for_the_earliest_real_deadline_without_polling_in_flight()
     let mut app = App::new(&test_ctx());
     let now = Instant::now();
     let far = now + Duration::from_secs(30);
-    assert_eq!(app.next_timeout(now, None, None), None);
+    assert_eq!(app.next_timeout(now, None, None, None), None);
     assert_eq!(
-        app.next_timeout(now, Some(far), None),
+        app.next_timeout(now, Some(far), None, None),
         Some(Duration::from_secs(30))
     );
     assert_eq!(
-        app.next_timeout(now, Some(far), Some(now + Duration::from_millis(40))),
+        app.next_timeout(now, Some(far), Some(now + Duration::from_millis(40)), None),
         Some(Duration::from_millis(40))
+    );
+    assert_eq!(
+        app.next_timeout(now, Some(far), None, Some(now + Duration::from_millis(200))),
+        Some(Duration::from_millis(200))
     );
 
     // Outstanding background fetches wake event_rx directly and must not shorten the timeout.
     app.in_flight = 3;
     assert_eq!(
-        app.next_timeout(now, Some(far), None),
+        app.next_timeout(now, Some(far), None, None),
         Some(Duration::from_secs(30))
     );
 
     app.preview_pending_since = Some(now - Duration::from_millis(100));
     assert_eq!(
-        app.next_timeout(now, Some(far), None),
+        app.next_timeout(now, Some(far), None, None),
         Some(PREVIEW_DEBOUNCE - Duration::from_millis(100))
     );
 
+    // An overdue pending preview while a slow preview fetch is already in flight
+    // must NOT return Duration::ZERO and spin the UI loop.
     app.preview_pending_since = Some(now - PREVIEW_DEBOUNCE * 2);
-    assert_eq!(app.next_timeout(now, Some(far), None), Some(Duration::ZERO));
+    app.preview_in_flight = Some(1);
+    assert!(app.next_preview_fetch(now).is_none());
+    assert!(app.preview_pending_since.is_some());
+    assert_eq!(
+        app.next_timeout(now, Some(far), None, None),
+        Some(Duration::from_secs(30))
+    );
+}
+
+#[test]
+fn local_liveness_check_detects_dead_cli_agents_without_polling_persistent_ones() {
+    let mut app = App::new(&test_ctx());
+    assert!(!app.needs_local_liveness_check());
+
+    // Persistent connected plugin or desktop hook does not need local liveness polling.
+    let mut persistent = listed("omp", "p1", None);
+    persistent.kind = SessionKind::Plugin;
+    persistent.connected = true;
+    let mut desktop = listed("claude", "d1", None);
+    desktop.source = Source::Desktop;
+    app.sessions = vec![persistent, desktop];
+    assert!(!app.needs_local_liveness_check());
+
+    // A CLI hook with a live PID needs local liveness checks and starts active.
+    let mut cli = listed("codex", "c1", None);
+    cli.pid = Some(std::process::id());
+    app.sessions = vec![cli.clone()];
+    assert!(app.needs_local_liveness_check());
+    assert!(!app.has_inactive_session(crate::store::now_ms()));
+
+    // Once that PID dies, has_inactive_session flips true immediately.
+    cli.pid = Some(u32::MAX);
+    app.sessions = vec![cli];
+    assert!(app.has_inactive_session(crate::store::now_ms()));
+
+    // Resumable view does not run active-list liveness checks.
+    app.view = View::Resumable;
+    assert!(!app.needs_local_liveness_check());
+}
+
+#[cfg(unix)]
+#[test]
+fn watch_subscriber_backs_off_permanently_against_pre_watch_server() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+    use std::sync::atomic::AtomicUsize;
+
+    let root = tempfile::tempdir().unwrap();
+    let ctx = Context::for_test(root.path(), &root.path().join("agent-berth"));
+    std::fs::create_dir_all(ctx.socket_path().parent().unwrap()).unwrap();
+    let listener = UnixListener::bind(ctx.socket_path()).unwrap();
+    listener.set_nonblocking(true).unwrap();
+
+    let watch_attempts = Arc::new(AtomicUsize::new(0));
+    let server_stop = Arc::new(AtomicBool::new(false));
+    let server_attempts = watch_attempts.clone();
+    let stop_srv = server_stop.clone();
+    let server = thread::spawn(move || {
+        while !stop_srv.load(Ordering::Acquire) {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    let mut reader = BufReader::new(stream);
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        continue;
+                    }
+                    if line.contains("\"ping\"") {
+                        let _ = reader.get_mut().write_all(b"{\"status\":\"ok\"}\n");
+                        let _ = reader.get_mut().flush();
+                    } else if line.contains("\"watch\"") {
+                        server_attempts.fetch_add(1, Ordering::SeqCst);
+                        // Pre-Watch server fails to parse and closes the connection.
+                    }
+                }
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let (tx, _rx) = mpsc::channel();
+    let stop = Arc::new(AtomicBool::new(false));
+    let handle = spawn_watch_subscriber(ctx, tx, stop.clone());
+    handle.join().unwrap();
+    server_stop.store(true, Ordering::Release);
+    server.join().unwrap();
+
+    assert_eq!(watch_attempts.load(Ordering::SeqCst), 1);
 }
 
 #[test]
