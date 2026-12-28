@@ -1,5 +1,5 @@
 use std::collections::btree_map::Entry;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
@@ -734,15 +734,14 @@ impl Store {
     /// waiting, then hide again once that ends. Quieted ids, such as archived
     /// DeepSeek Harness sessions, follow the current status instead. A resume
     /// hide stays out until its report clears it.
-    fn keep(&self, session: &ListedSession) -> bool {
-        if self.is_manual_removal(&session.provider, &session.session_id) {
-            return session.status.is_busy()
-                && self.is_revived(&session.provider, &session.session_id);
+    fn keep_status(&self, provider: &str, session_id: &str, status: AgentStatus) -> bool {
+        if self.is_manual_removal(provider, session_id) {
+            return status.is_busy() && self.is_revived(provider, session_id);
         }
-        if self.is_quiet(&session.provider, &session.session_id) {
-            return session.status.is_busy();
+        if self.is_quiet(provider, session_id) {
+            return status.is_busy();
         }
-        !self.is_removed(&session.provider, &session.session_id)
+        !self.is_removed(provider, session_id)
     }
 
     fn is_revived(&self, provider: &str, session_id: &str) -> bool {
@@ -928,179 +927,156 @@ impl Store {
         self.listed_sessions(false)
     }
 
-    fn listed_sessions(&self, include_closed: bool) -> Vec<ListedSession> {
-        let mut out = Vec::new();
+    fn candidates(&self, include_closed: bool) -> Vec<Candidate<'_>> {
         let hosts = reporting_hosts(self);
+        let mut best: BTreeMap<(&str, &str, SessionKind), Candidate<'_>> = BTreeMap::new();
+
         for (provider, sessions) in &self.hooks {
             for (sid, session) in sessions {
-                let mut cmdline = session.cmdline.clone();
-                if cmdline.is_empty() {
-                    cmdline = providers::resume_cmd(provider, sid);
+                let hidden = !self.keep_status(provider, sid, session.status);
+                if !include_closed && (hidden || session.exited) {
+                    continue;
                 }
-                out.push(ListedSession {
-                    provider: provider.clone(),
-                    session_id: sid.clone(),
+                let candidate = Candidate {
+                    provider: provider.as_str(),
+                    session_id: sid.as_str(),
+                    kind: SessionKind::Hook,
                     status: session.status,
                     source: session.source,
-                    cwd: session.cwd.clone(),
-                    cmdline,
                     pid: session.pid,
-                    created_ms: created_or(session.created_ms, session.last_report_ms),
                     last_report_ms: session.last_report_ms,
-                    kind: SessionKind::Hook,
-                    parent_id: session.parent_id.clone(),
+                    parent_id: session.parent_id.as_deref(),
                     exited: session.exited,
-                    title: session.title.clone(),
-                    transcript_path: session.transcript_path.clone(),
                     pane_pid: None,
                     front: false,
                     tabbed: false,
-                    memo: None,
-                    turns_started: session.turns_started,
-                    turns_ended: session.turns_ended,
-                    delegator: session.delegator.clone(),
-                    hidden: false,
+                    hidden,
                     connected: false,
-                });
+                    origin: CandidateSource::Hook(session),
+                };
+                insert_best(&mut best, candidate);
             }
         }
+
         for (provider, instances) in &self.snapshots {
-            let turns = self.turns.get(provider);
-            let delegators = self.delegators.get(provider);
             for (instance, snapshot) in instances {
+                if !include_closed && snapshot.exited {
+                    continue;
+                }
                 let connected = self.is_connected(provider, instance);
-                let blocking: std::collections::BTreeSet<_> =
-                    snapshot.blocking.iter().cloned().collect();
+                let blocking: HashSet<&str> = if snapshot.blocking.is_empty() {
+                    HashSet::new()
+                } else {
+                    snapshot.blocking.iter().map(String::as_str).collect()
+                };
+                let source = if snapshot.desktop {
+                    Source::Desktop
+                } else {
+                    Source::Cli
+                };
                 for (sid, kind) in &snapshot.status {
-                    let status = if blocking.contains(sid) {
+                    let status = if blocking.contains(sid.as_str()) {
                         AgentStatus::Waiting
                     } else if matches!(kind.as_str(), "busy" | "retry") {
                         AgentStatus::Running
                     } else {
                         AgentStatus::Idle
                     };
-                    let mut cmdline = snapshot.cmdline.clone();
-                    if cmdline.is_empty() {
-                        cmdline = providers::resume_cmd(provider, sid);
+                    let hidden = !self.keep_status(provider, sid, status);
+                    if !include_closed && hidden {
+                        continue;
                     }
-                    let counts = turns
-                        .and_then(|bucket| bucket.get(sid))
-                        .copied()
-                        .unwrap_or_default();
-                    out.push(ListedSession {
-                        provider: provider.clone(),
-                        session_id: sid.clone(),
-                        status,
-                        source: if snapshot.desktop {
-                            Source::Desktop
-                        } else {
-                            Source::Cli
-                        },
-                        cwd: snapshot.cwd.clone(),
-                        cmdline,
-                        pid: snapshot.pid,
-                        created_ms: created_or(snapshot.created_ms, snapshot.last_report_ms),
-                        last_report_ms: snapshot.last_report_ms,
+                    let candidate = Candidate {
+                        provider: provider.as_str(),
+                        session_id: sid.as_str(),
                         kind: SessionKind::Plugin,
+                        status,
+                        source,
+                        pid: snapshot.pid,
+                        last_report_ms: snapshot.last_report_ms,
                         parent_id: None,
                         exited: snapshot.exited,
-                        title: snapshot.titles.get(sid).cloned(),
-                        transcript_path: None,
                         pane_pid: None,
                         front: false,
                         tabbed: false,
-                        memo: None,
-                        turns_started: counts.started,
-                        turns_ended: counts.ended,
-                        delegator: delegators.and_then(|bucket| bucket.get(sid)).cloned(),
-                        hidden: false,
+                        hidden,
                         connected,
-                    });
+                        origin: CandidateSource::Plugin(snapshot),
+                    };
+                    insert_best(&mut best, candidate);
                 }
             }
         }
-        for session in &mut out {
-            session.hidden = !self.keep(session);
+
+        let mut out = Vec::with_capacity(best.len());
+        for mut candidate in best.into_values() {
+            if candidate.kind == SessionKind::Plugin {
+                let (pane_pid, front) =
+                    attribute_host(candidate.provider, candidate.session_id, &hosts);
+                candidate.pane_pid = pane_pid;
+                candidate.front = front;
+                candidate.tabbed = pane_pid.is_some()
+                    || self.tabs_host(candidate.provider, candidate.session_id, &hosts);
+            }
+            // Closed tabs emit no session events; the hosting TUI's tab list is
+            // the only removal signal. An idle session outside every live host's
+            // tabs is a closed tab (or a finished headless run), so hide it once
+            // hosting has marked it or while any live host reports for the
+            // provider. Busy sessions keep running in the server even after
+            // their tab closes.
+            let keep_row = include_closed
+                || (!candidate.exited
+                    && (candidate.kind != SessionKind::Plugin
+                        || candidate.status.is_busy()
+                        || candidate.pane_pid.is_some()
+                        || !candidate.tabbed));
+            if keep_row {
+                out.push(candidate);
+            }
         }
-        out.retain(|session| include_closed || !session.hidden);
-        let mut best: BTreeMap<(String, String, SessionKind), ListedSession> = BTreeMap::new();
-        for mut session in out {
-            let key = (
-                session.provider.clone(),
-                session.session_id.clone(),
-                session.kind,
-            );
-            if session.kind == SessionKind::Plugin {
-                attribute_host(&mut session, &hosts);
-                session.tabbed = session.pane_pid.is_some() || self.tabs_host(&session, &hosts);
-            }
-            match best.get(&key) {
-                Some(existing)
-                    if (!existing.exited && session.exited)
-                        || (existing.exited == session.exited
-                            && existing.last_report_ms >= session.last_report_ms) => {}
-                _ => {
-                    best.insert(key, session);
-                }
-            }
-        }
-        let mut out: Vec<ListedSession> = best.into_values().collect();
-        for session in &mut out {
-            session.memo = self
-                .memo(&session.provider, &session.session_id)
-                .map(str::to_string);
-        }
-        // Closed tabs emit no session events; the hosting TUI's tab list is
-        // the only removal signal. An idle session outside every live host's
-        // tabs is a closed tab (or a finished headless run), so hide it once
-        // hosting has marked it or while any live host reports for the
-        // provider. Busy sessions keep running in the server even after
-        // their tab closes.
-        out.retain(|session| {
-            if !include_closed && session.exited {
-                return false;
-            }
-            if include_closed
-                || session.kind != SessionKind::Plugin
-                || session.status.is_busy()
-                || session.pane_pid.is_some()
-            {
-                return true;
-            }
-            !session.tabbed
-        });
-        out.sort_by(|a, b| (&a.provider, &a.session_id).cmp(&(&b.provider, &b.session_id)));
         out
+    }
+
+    fn listed_sessions(&self, include_closed: bool) -> Vec<ListedSession> {
+        self.candidates(include_closed)
+            .into_iter()
+            .map(|candidate| candidate.into_listed(self))
+            .collect()
     }
 
     /// The session belongs to a TUI that hosts sessions as tabs: it has been
     /// hosted as one, or a live host reports tabs for its provider.
-    fn tabs_host(&self, session: &ListedSession, hosts: &[SessionHost]) -> bool {
+    fn tabs_host(&self, provider: &str, session_id: &str, hosts: &[SessionHost<'_>]) -> bool {
         let hosted_ever = self
             .hosted
-            .get(&session.provider)
-            .is_some_and(|set| set.contains(&session.session_id));
-        hosted_ever || hosts.iter().any(|host| host.provider == session.provider)
+            .get(provider)
+            .is_some_and(|set| set.contains(session_id));
+        hosted_ever || hosts.iter().any(|host| host.provider == provider)
     }
 
     pub fn active(&self) -> Vec<ListedSession> {
         let now = now_ms();
-        self.listed()
+        self.candidates(false)
             .into_iter()
-            .filter(|session| session.is_active(now))
+            .filter(|candidate| candidate.is_active(now))
+            .map(|candidate| candidate.into_listed(self))
             .collect()
     }
 
     pub fn stats(&self) -> Vec<ProviderStats> {
-        let mut by_provider: BTreeMap<String, ProviderStats> = BTreeMap::new();
-        for session in self.active() {
+        let now = now_ms();
+        let mut by_provider: BTreeMap<&str, ProviderStats> = BTreeMap::new();
+        for candidate in self.candidates(false) {
+            if !candidate.is_active(now) {
+                continue;
+            }
             by_provider
-                .entry(session.provider.clone())
+                .entry(candidate.provider)
                 .or_insert_with(|| ProviderStats {
-                    provider: session.provider.clone(),
+                    provider: candidate.provider.to_string(),
                     ..ProviderStats::default()
                 })
-                .add(session.status);
+                .add(candidate.status);
         }
         by_provider.into_values().collect()
     }
@@ -1214,13 +1190,188 @@ impl Store {
     }
 }
 
+enum CandidateSource<'a> {
+    Hook(&'a AgentSession),
+    Plugin(&'a PluginSnapshot),
+}
+
+struct Candidate<'a> {
+    provider: &'a str,
+    session_id: &'a str,
+    kind: SessionKind,
+    status: AgentStatus,
+    source: Source,
+    pid: Option<u32>,
+    last_report_ms: u64,
+    parent_id: Option<&'a str>,
+    exited: bool,
+    pane_pid: Option<u32>,
+    front: bool,
+    tabbed: bool,
+    hidden: bool,
+    connected: bool,
+    origin: CandidateSource<'a>,
+}
+
+impl<'a> Candidate<'a> {
+    fn is_active(&self, now_ms: u64) -> bool {
+        is_session_active(
+            self.exited,
+            self.parent_id.is_some(),
+            self.kind,
+            self.source,
+            self.status,
+            self.pid,
+            self.connected,
+            self.last_report_ms,
+            now_ms,
+        )
+    }
+
+    fn into_listed(self, store: &Store) -> ListedSession {
+        let memo = store
+            .memo(self.provider, self.session_id)
+            .map(str::to_string);
+        match self.origin {
+            CandidateSource::Hook(session) => {
+                let cmdline = if session.cmdline.is_empty() {
+                    providers::resume_cmd(self.provider, self.session_id)
+                } else {
+                    session.cmdline.clone()
+                };
+                ListedSession {
+                    provider: self.provider.to_string(),
+                    session_id: self.session_id.to_string(),
+                    status: self.status,
+                    source: self.source,
+                    cwd: session.cwd.clone(),
+                    cmdline,
+                    pid: self.pid,
+                    created_ms: created_or(session.created_ms, self.last_report_ms),
+                    last_report_ms: self.last_report_ms,
+                    kind: SessionKind::Hook,
+                    parent_id: session.parent_id.clone(),
+                    exited: self.exited,
+                    title: session.title.clone(),
+                    memo,
+                    transcript_path: session.transcript_path.clone(),
+                    pane_pid: None,
+                    front: false,
+                    tabbed: false,
+                    turns_started: session.turns_started,
+                    turns_ended: session.turns_ended,
+                    delegator: session.delegator.clone(),
+                    hidden: self.hidden,
+                    connected: false,
+                }
+            }
+            CandidateSource::Plugin(snapshot) => {
+                let cmdline = if snapshot.cmdline.is_empty() {
+                    providers::resume_cmd(self.provider, self.session_id)
+                } else {
+                    snapshot.cmdline.clone()
+                };
+                let counts = store
+                    .turns
+                    .get(self.provider)
+                    .and_then(|bucket| bucket.get(self.session_id))
+                    .copied()
+                    .unwrap_or_default();
+                let delegator = store
+                    .delegators
+                    .get(self.provider)
+                    .and_then(|bucket| bucket.get(self.session_id))
+                    .cloned();
+                ListedSession {
+                    provider: self.provider.to_string(),
+                    session_id: self.session_id.to_string(),
+                    status: self.status,
+                    source: self.source,
+                    cwd: snapshot.cwd.clone(),
+                    cmdline,
+                    pid: self.pid,
+                    created_ms: created_or(snapshot.created_ms, self.last_report_ms),
+                    last_report_ms: self.last_report_ms,
+                    kind: SessionKind::Plugin,
+                    parent_id: None,
+                    exited: self.exited,
+                    title: snapshot.titles.get(self.session_id).cloned(),
+                    memo,
+                    transcript_path: None,
+                    pane_pid: self.pane_pid,
+                    front: self.front,
+                    tabbed: self.tabbed,
+                    turns_started: counts.started,
+                    turns_ended: counts.ended,
+                    delegator,
+                    hidden: self.hidden,
+                    connected: self.connected,
+                }
+            }
+        }
+    }
+}
+
+fn insert_best<'a>(
+    best: &mut BTreeMap<(&'a str, &'a str, SessionKind), Candidate<'a>>,
+    candidate: Candidate<'a>,
+) {
+    let key = (candidate.provider, candidate.session_id, candidate.kind);
+    match best.get(&key) {
+        Some(existing)
+            if (!existing.exited && candidate.exited)
+                || (existing.exited == candidate.exited
+                    && existing.last_report_ms >= candidate.last_report_ms) => {}
+        _ => {
+            best.insert(key, candidate);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn is_session_active(
+    exited: bool,
+    has_parent: bool,
+    kind: SessionKind,
+    source: Source,
+    status: AgentStatus,
+    pid: Option<u32>,
+    connected: bool,
+    last_report_ms: u64,
+    now_ms: u64,
+) -> bool {
+    if exited || has_parent {
+        return false;
+    }
+    match kind {
+        SessionKind::Plugin => {
+            if connected {
+                return true;
+            }
+            match pid {
+                Some(pid) => pid_alive(pid),
+                None => now_ms.saturating_sub(last_report_ms) <= PLUGIN_STALE.as_millis() as u64,
+            }
+        }
+        SessionKind::Hook => {
+            if source == Source::Desktop {
+                return true;
+            }
+            match pid {
+                Some(pid) => pid_alive(pid),
+                None => status.is_busy(),
+            }
+        }
+    }
+}
+
 /// A live process that hosts plugin sessions as tabs, such as an OpenCode 2
 /// TUI reporting through its CLI plugin part.
-struct SessionHost {
-    provider: String,
+struct SessionHost<'a> {
+    provider: &'a str,
     pid: u32,
-    front: Option<String>,
-    tabs: BTreeSet<String>,
+    front: Option<&'a str>,
+    tabs: HashSet<&'a str>,
     last_report_ms: u64,
 }
 
@@ -1238,7 +1389,7 @@ pub fn read_quiet(ctx: &crate::paths::Context) -> BTreeMap<String, BTreeSet<Stri
     quiet
 }
 
-fn reporting_hosts(store: &Store) -> Vec<SessionHost> {
+fn reporting_hosts(store: &Store) -> Vec<SessionHost<'_>> {
     store
         .snapshots
         .iter()
@@ -1257,10 +1408,10 @@ fn reporting_hosts(store: &Store) -> Vec<SessionHost> {
                 return None;
             }
             Some(SessionHost {
-                provider: provider.clone(),
+                provider: provider.as_str(),
                 pid,
-                front: snapshot.front.clone(),
-                tabs: tabs.iter().cloned().collect(),
+                front: snapshot.front.as_deref(),
+                tabs: tabs.iter().map(String::as_str).collect(),
                 last_report_ms: snapshot.last_report_ms,
             })
         })
@@ -1269,21 +1420,30 @@ fn reporting_hosts(store: &Store) -> Vec<SessionHost> {
 
 /// Attach pane attribution from the hosting processes: the session's pane is
 /// the one running a host that tabs it, preferring a host showing it in front.
-fn attribute_host(session: &mut ListedSession, hosts: &[SessionHost]) {
-    let mut candidates: Vec<&SessionHost> = hosts
-        .iter()
-        .filter(|host| host.provider == session.provider && host.tabs.contains(&session.session_id))
-        .collect();
-    candidates.sort_by_key(|host| std::cmp::Reverse(host.last_report_ms));
-    let Some(host) = candidates
-        .iter()
-        .find(|host| host.front.as_deref() == Some(session.session_id.as_str()))
-        .or_else(|| candidates.first())
-    else {
-        return;
-    };
-    session.pane_pid = Some(host.pid);
-    session.front = host.front.as_deref() == Some(session.session_id.as_str());
+fn attribute_host(
+    provider: &str,
+    session_id: &str,
+    hosts: &[SessionHost<'_>],
+) -> (Option<u32>, bool) {
+    let mut best_front: Option<&SessionHost<'_>> = None;
+    let mut best_any: Option<&SessionHost<'_>> = None;
+    for host in hosts {
+        if host.provider != provider || !host.tabs.contains(session_id) {
+            continue;
+        }
+        if best_any.is_none_or(|best| host.last_report_ms > best.last_report_ms) {
+            best_any = Some(host);
+        }
+        if host.front == Some(session_id)
+            && best_front.is_none_or(|best| host.last_report_ms > best.last_report_ms)
+        {
+            best_front = Some(host);
+        }
+    }
+    match best_front.or(best_any) {
+        Some(host) => (Some(host.pid), host.front == Some(session_id)),
+        None => (None, false),
+    }
 }
 
 /// Stable short identifier for a session, derived only from its provider and
@@ -1334,32 +1494,17 @@ impl ListedSession {
     }
 
     pub fn is_active(&self, now_ms: u64) -> bool {
-        if self.exited || self.parent_id.is_some() {
-            return false;
-        }
-        match self.kind {
-            SessionKind::Plugin => {
-                if self.connected {
-                    return true;
-                }
-                match self.pid {
-                    Some(pid) => pid_alive(pid),
-                    None => {
-                        now_ms.saturating_sub(self.last_report_ms)
-                            <= PLUGIN_STALE.as_millis() as u64
-                    }
-                }
-            }
-            SessionKind::Hook => {
-                if self.source == Source::Desktop {
-                    return true;
-                }
-                match self.pid {
-                    Some(pid) => pid_alive(pid),
-                    None => self.status.is_busy(),
-                }
-            }
-        }
+        is_session_active(
+            self.exited,
+            self.parent_id.is_some(),
+            self.kind,
+            self.source,
+            self.status,
+            self.pid,
+            self.connected,
+            self.last_report_ms,
+            now_ms,
+        )
     }
 
     pub fn process_attached(&self) -> bool {

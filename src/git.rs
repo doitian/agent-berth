@@ -1,9 +1,16 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Mutex, OnceLock};
+use std::time::SystemTime;
 
 /// Current branch of the repository containing `cwd`, including linked worktrees.
 pub fn branch(cwd: &Path) -> Option<String> {
     let git_dir = find_git_dir(cwd)?;
+    branch_from_git_dir(&git_dir)
+}
+
+fn branch_from_git_dir(git_dir: &Path) -> Option<String> {
     let head = std::fs::read_to_string(git_dir.join("HEAD")).ok()?;
     let head = head.trim();
     if let Some(reference) = head.strip_prefix("ref: ") {
@@ -26,7 +33,7 @@ pub struct RepoInfo {
 }
 
 pub fn repo_info(cwd: &Path) -> Option<RepoInfo> {
-    find_git_dir(cwd)?;
+    let git_dir = find_git_dir(cwd)?;
     let output = Command::new("git")
         .arg("-C")
         .arg(cwd)
@@ -37,8 +44,8 @@ pub fn repo_info(cwd: &Path) -> Option<RepoInfo> {
         return None;
     }
     let status = parse_porcelain(&String::from_utf8_lossy(&output.stdout));
-    let branch = branch(cwd).unwrap_or_else(|| "-".into());
-    let github = github_remote(cwd);
+    let branch = branch_from_git_dir(&git_dir).unwrap_or_else(|| "-".into());
+    let github = github_remote_for_git_dir(cwd, &git_dir);
     Some(RepoInfo {
         branch,
         status,
@@ -92,7 +99,191 @@ fn parse_porcelain(text: &str) -> RepoStatus {
     state
 }
 
-fn github_remote(cwd: &Path) -> Option<String> {
+#[derive(Clone, PartialEq, Eq)]
+struct FileStamp {
+    mtime: SystemTime,
+    len: u64,
+}
+
+#[derive(Clone)]
+struct CachedRemote {
+    config: Option<FileStamp>,
+    worktree_config: Option<FileStamp>,
+    github: Option<String>,
+}
+
+static REMOTE_CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedRemote>>> = OnceLock::new();
+
+fn file_stamp(path: &Path) -> Option<FileStamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some(FileStamp {
+        mtime: meta.modified().ok()?,
+        len: meta.len(),
+    })
+}
+
+fn common_git_dir(git_dir: &Path) -> PathBuf {
+    let Ok(text) = std::fs::read_to_string(git_dir.join("commondir")) else {
+        return git_dir.to_path_buf();
+    };
+    let target = text.trim();
+    if target.is_empty() {
+        return git_dir.to_path_buf();
+    }
+    let path = PathBuf::from(target);
+    if path.is_absolute() {
+        path
+    } else {
+        git_dir.join(path)
+    }
+}
+
+fn github_remote_for_git_dir(cwd: &Path, git_dir: &Path) -> Option<String> {
+    let common_dir = common_git_dir(git_dir);
+    let config_path = common_dir.join("config");
+    let worktree_config_path = (common_dir != git_dir).then(|| git_dir.join("config.worktree"));
+    let config_stamp = file_stamp(&config_path);
+    let worktree_stamp = worktree_config_path.as_deref().and_then(file_stamp);
+
+    let cache = REMOTE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if config_stamp.is_some()
+        && let Ok(guard) = cache.lock()
+        && let Some(entry) = guard.get(git_dir)
+        && entry.config == config_stamp
+        && entry.worktree_config == worktree_stamp
+    {
+        return entry.github.clone();
+    }
+
+    let mut github = None;
+    let mut has_include = false;
+    // Worktree config overrides shared config when extensions.worktreeConfig is enabled.
+    let mut origin_found = false;
+    if let Some(wt_path) = worktree_config_path.as_deref()
+        && let Ok(text) = std::fs::read_to_string(wt_path)
+    {
+        let parsed = parse_github_remote_from_config(&text);
+        has_include |= parsed.has_include;
+        if parsed.origin.is_some() {
+            github = parsed.origin;
+            origin_found = true;
+        } else if parsed.fallback.is_some() {
+            github = parsed.fallback;
+        }
+    }
+    if !origin_found && let Ok(text) = std::fs::read_to_string(&config_path) {
+        let parsed = parse_github_remote_from_config(&text);
+        has_include |= parsed.has_include;
+        if parsed.origin.is_some() {
+            github = parsed.origin;
+        } else if github.is_none() {
+            github = parsed.fallback;
+        }
+    }
+    if github.is_none() && has_include {
+        github = github_remote_cmd(cwd);
+    }
+
+    if config_stamp.is_some()
+        && let Ok(mut guard) = cache.lock()
+    {
+        guard.insert(
+            git_dir.to_path_buf(),
+            CachedRemote {
+                config: config_stamp,
+                worktree_config: worktree_stamp,
+                github: github.clone(),
+            },
+        );
+    }
+    github
+}
+
+struct ParsedConfigRemotes {
+    origin: Option<String>,
+    fallback: Option<String>,
+    has_include: bool,
+}
+
+fn parse_github_remote_from_config(text: &str) -> ParsedConfigRemotes {
+    let mut current_remote: Option<&str> = None;
+    let mut origin = None;
+    let mut fallback = None;
+    let mut has_include = false;
+
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if let Some(header) = line.strip_prefix('[') {
+            current_remote = None;
+            if let Some(end) = header.rfind(']') {
+                let inner = header[..end].trim();
+                let mut parts = inner.splitn(2, char::is_whitespace);
+                let section = parts.next().unwrap_or("");
+                if section.eq_ignore_ascii_case("include")
+                    || section.eq_ignore_ascii_case("includeif")
+                {
+                    has_include = true;
+                } else if section.eq_ignore_ascii_case("remote")
+                    && let Some(rest) = parts.next()
+                {
+                    let rest = rest.trim();
+                    if let Some(name) = rest.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+                        current_remote = Some(name);
+                    }
+                }
+            }
+            continue;
+        }
+        let Some(remote_name) = current_remote else {
+            continue;
+        };
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        if !key.trim().eq_ignore_ascii_case("url") {
+            continue;
+        }
+        let url = unquote_git_config_value(value);
+        if let Some(repo) = parse_github_url(&url) {
+            if remote_name == "origin" {
+                origin = Some(repo);
+                break;
+            }
+            fallback.get_or_insert(repo);
+        }
+    }
+
+    ParsedConfigRemotes {
+        origin,
+        fallback,
+        has_include,
+    }
+}
+
+fn unquote_git_config_value(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for ch in raw.trim().chars() {
+        if escaped {
+            out.push(ch);
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' => escaped = true,
+            '"' => in_quotes = !in_quotes,
+            '#' | ';' if !in_quotes => break,
+            _ => out.push(ch),
+        }
+    }
+    out.trim_end().to_string()
+}
+
+fn github_remote_cmd(cwd: &Path) -> Option<String> {
     let output = Command::new("git")
         .arg("-C")
         .arg(cwd)

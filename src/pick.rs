@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -7,6 +8,89 @@ use anyhow::{Context, Result, bail};
 use crate::git;
 use crate::paths;
 use crate::store::ListedSession;
+
+/// Pre-tokenized, ASCII-lowercased search query shared across sessions.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Query {
+    terms: Vec<String>,
+}
+
+impl Query {
+    pub(crate) fn new(patterns: &[String]) -> Self {
+        Self {
+            terms: terms(patterns),
+        }
+    }
+
+    pub(crate) fn from_str(pattern: &str) -> Self {
+        Self {
+            terms: pattern
+                .split_whitespace()
+                .map(str::to_ascii_lowercase)
+                .collect(),
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.terms.is_empty()
+    }
+
+    /// Checks in-memory fields first so sessions that already match never
+    /// touch the filesystem for `git::branch`, and invokes `branch_matches` at
+    /// most once per session only for terms not found in memory.
+    pub(crate) fn matches_with(
+        &self,
+        session: &ListedSession,
+        branch_matches: impl FnOnce(&str, &mut dyn FnMut(&str) -> bool) -> bool,
+    ) -> bool {
+        if self.terms.is_empty() {
+            return true;
+        }
+        let cwd = session.cwd.as_deref().unwrap_or("");
+        let folder = folder_name(cwd);
+        let mut id: Option<String> = None;
+        let mut needs_branch: Vec<&str> = Vec::new();
+
+        for term in &self.terms {
+            let term = term.as_str();
+            if in_memory_match(session, cwd, folder.as_deref(), &mut id, term) {
+                continue;
+            }
+            if cwd.is_empty() {
+                return false;
+            }
+            needs_branch.push(term);
+        }
+
+        if needs_branch.is_empty() {
+            return true;
+        }
+        branch_matches(cwd, &mut |branch| {
+            needs_branch
+                .iter()
+                .all(|term| contains_ignore_ascii_case(branch, term))
+        })
+    }
+}
+
+/// Per-cwd cache of `git::branch` lookups for batch CLI filtering and display.
+#[derive(Default)]
+pub(crate) struct BranchCache {
+    entries: HashMap<String, Option<String>>,
+}
+
+impl BranchCache {
+    pub(crate) fn branch(&mut self, cwd: &str) -> Option<&str> {
+        if cwd.is_empty() {
+            return None;
+        }
+        if !self.entries.contains_key(cwd) {
+            let branch = git::branch(Path::new(cwd));
+            self.entries.insert(cwd.to_string(), branch);
+        }
+        self.entries.get(cwd).and_then(Option::as_deref)
+    }
+}
 
 pub fn single(sessions: &[ListedSession], pattern: &str) -> Result<Option<ListedSession>> {
     let candidates = filter(sessions, &[pattern.to_string()]);
@@ -61,16 +145,18 @@ pub fn multi(sessions: &[ListedSession], patterns: &[String]) -> Result<Vec<List
 }
 
 pub(crate) fn filter(sessions: &[ListedSession], patterns: &[String]) -> Vec<ListedSession> {
-    let terms = terms(patterns);
+    let query = Query::new(patterns);
+    if query.is_empty() {
+        return sessions.to_vec();
+    }
+    let mut branches = BranchCache::default();
     sessions
         .iter()
-        .filter(|session| matches_terms(session, &terms))
+        .filter(|session| {
+            query.matches_with(session, |cwd, pred| branches.branch(cwd).is_some_and(pred))
+        })
         .cloned()
         .collect()
-}
-
-pub(crate) fn matches(session: &ListedSession, patterns: &[String]) -> bool {
-    matches_terms(session, &terms(patterns))
 }
 
 fn terms(patterns: &[String]) -> Vec<String> {
@@ -81,32 +167,48 @@ fn terms(patterns: &[String]) -> Vec<String> {
         .collect()
 }
 
-fn matches_terms(session: &ListedSession, terms: &[String]) -> bool {
-    if terms.is_empty() {
-        return true;
-    }
-    let haystack = search_text(session);
-    terms.iter().all(|term| haystack.contains(term.as_str()))
+fn in_memory_match(
+    session: &ListedSession,
+    cwd: &str,
+    folder: Option<&str>,
+    id: &mut Option<String>,
+    term: &str,
+) -> bool {
+    contains_ignore_ascii_case(&session.provider, term)
+        || contains_ignore_ascii_case(&session.session_id, term)
+        || contains_ignore_ascii_case(session.status.as_str(), term)
+        || session
+            .title
+            .as_deref()
+            .is_some_and(|title| contains_ignore_ascii_case(title, term))
+        || session
+            .memo
+            .as_deref()
+            .is_some_and(|memo| contains_ignore_ascii_case(memo, term))
+        || contains_ignore_ascii_case(cwd, term)
+        || folder.is_some_and(|name| contains_ignore_ascii_case(name, term))
+        || session
+            .delegator
+            .as_deref()
+            .is_some_and(|delegator| contains_ignore_ascii_case(delegator, term))
+        || contains_ignore_ascii_case(id.get_or_insert_with(|| session.id()), term)
 }
 
-fn search_text(session: &ListedSession) -> String {
-    let cwd = session.cwd.clone().unwrap_or_default();
-    let branch = git::branch(Path::new(&cwd)).unwrap_or_default();
-    let folder = folder_name(&cwd).unwrap_or_default();
-    format!(
-        "{} {} {} {} {} {} {} {} {} {}",
-        session.id(),
-        session.provider,
-        session.session_id,
-        session.status.as_str(),
-        session.title.as_deref().unwrap_or(""),
-        session.memo.as_deref().unwrap_or(""),
-        cwd,
-        folder,
-        branch,
-        session.delegator.as_deref().unwrap_or(""),
-    )
-    .to_ascii_lowercase()
+fn contains_ignore_ascii_case(haystack: &str, needle_lower: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle_lower.as_bytes();
+    if n.is_empty() {
+        return true;
+    }
+    if n.len() > h.len() {
+        return false;
+    }
+    h.windows(n.len()).any(|window| {
+        window
+            .iter()
+            .zip(n)
+            .all(|(&hb, &nb)| hb.to_ascii_lowercase() == nb)
+    })
 }
 
 fn select(
@@ -117,10 +219,16 @@ fn select(
     if !paths::on_path("fzf") {
         bail!("fzf is required to select a session");
     }
+    let mut branches = BranchCache::default();
     let lines: Vec<String> = sessions
         .iter()
         .enumerate()
-        .map(|(index, session)| format!("{index}\t{}", display_line(session)))
+        .map(|(index, session)| {
+            format!(
+                "{index}\t{}",
+                display_line_with_cache(session, &mut branches)
+            )
+        })
         .collect();
     let selected = run_fzf(&lines, patterns, multi)?;
     let mut out = Vec::new();
@@ -138,10 +246,15 @@ fn select(
     Ok(out)
 }
 
+#[cfg(test)]
 fn display_line(session: &ListedSession) -> String {
-    let cwd = session.cwd.clone().unwrap_or_default();
-    let branch = git::branch(Path::new(&cwd)).unwrap_or_else(|| "-".into());
-    let folder = folder_name(&cwd).unwrap_or_else(|| "-".into());
+    display_line_with_cache(session, &mut BranchCache::default())
+}
+
+fn display_line_with_cache(session: &ListedSession, branches: &mut BranchCache) -> String {
+    let cwd = session.cwd.as_deref().unwrap_or("");
+    let branch = branches.branch(cwd).unwrap_or("-");
+    let folder = folder_name(cwd).unwrap_or_else(|| "-".into());
     format!(
         "{}\t{}\t{}\t{}\t{}\t{}\t{}",
         session.id(),

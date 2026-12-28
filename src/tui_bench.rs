@@ -62,6 +62,7 @@ fn live_selection_timings() {
             sessions: sessions.clone(),
             panes: panes.clone(),
             processes: process::Table::snapshot(),
+            branches: HashMap::new(),
         };
         let input = refreshed();
         let start = Instant::now();
@@ -174,6 +175,7 @@ fn live_attach_timings() {
         sessions,
         panes,
         processes: process::Table::snapshot(),
+        branches: HashMap::new(),
     });
     let mut samples = Vec::new();
     for index in 0..app.filtered().len() {

@@ -210,3 +210,65 @@ fn repo_info_is_none_outside_repository() {
     let root = tempfile::tempdir().unwrap();
     assert!(repo_info(root.path()).is_none());
 }
+
+#[test]
+fn parses_github_remote_directly_from_git_config() {
+    let config = r#"
+[core]
+    repositoryformatversion = 0
+[remote "upstream"]
+    url = https://github.com/upstream/proj.git # comment
+[remote "origin"]
+    url = "git@github.com:myorg/proj.git"
+"#;
+    let parsed = parse_github_remote_from_config(config);
+    assert_eq!(parsed.origin.as_deref(), Some("myorg/proj"));
+    assert_eq!(parsed.fallback.as_deref(), Some("upstream/proj"));
+    assert!(!parsed.has_include);
+
+    let fallback_only = r#"
+[remote "fork"]
+    url = https://github.com/fork/repo
+[remote "origin"]
+    url = https://gitlab.com/other/repo.git
+"#;
+    let parsed = parse_github_remote_from_config(fallback_only);
+    assert_eq!(parsed.origin, None);
+    assert_eq!(parsed.fallback.as_deref(), Some("fork/repo"));
+
+    let with_include = "[include]\n    path = ~/.gitconfig.local\n";
+    assert!(parse_github_remote_from_config(with_include).has_include);
+}
+
+#[test]
+fn reads_github_remote_for_linked_worktree_via_commondir_and_invalidates_on_change() {
+    let root = tempfile::tempdir().unwrap();
+    let worktree = root.path().join("worktree");
+    let main_git = root.path().join("repo/.git");
+    let wt_git = main_git.join("worktrees/worktree");
+    write(&wt_git.join("HEAD"), "ref: refs/heads/topic\n");
+    write(&wt_git.join("commondir"), "../..\n");
+    write(
+        &main_git.join("config"),
+        "[remote \"origin\"]\n\turl = git@github.com:owner/first.git\n",
+    );
+    write(
+        &worktree.join(".git"),
+        &format!("gitdir: {}\n", wt_git.display()),
+    );
+
+    assert_eq!(
+        github_remote_for_git_dir(&worktree, &wt_git).as_deref(),
+        Some("owner/first")
+    );
+
+    // Updating the shared config with a different length invalidates the cache.
+    write(
+        &main_git.join("config"),
+        "[remote \"origin\"]\n\turl = git@github.com:owner/second-repo.git\n",
+    );
+    assert_eq!(
+        github_remote_for_git_dir(&worktree, &wt_git).as_deref(),
+        Some("owner/second-repo")
+    );
+}

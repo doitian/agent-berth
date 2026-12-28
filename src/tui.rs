@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io::{self, Stdout};
 use std::path::{Path, PathBuf};
@@ -212,8 +213,11 @@ struct Refreshed {
     sessions: Vec<ListedSession>,
     panes: Vec<Pane>,
     /// Listed here so resolving the selection's pane on the UI thread never
-    /// has to spawn `ps`.
+    /// has to inspect the OS process table.
     processes: process::Table,
+    /// Current branch per unique session cwd, read off the UI thread so `/`
+    /// filtering never performs synchronous filesystem walks.
+    branches: HashMap<String, Option<String>>,
 }
 
 #[derive(Clone)]
@@ -287,10 +291,21 @@ fn spawn_fetch(tx: &Sender<UiEvent>, fetch: Fetch) {
                     idle,
                     generation,
                 } = *request;
-                let result = db::query_sessions(&ctx, resumable, idle).map(|sessions| Refreshed {
-                    sessions,
-                    panes: host::list_panes(),
-                    processes: process::Table::snapshot(),
+                let result = db::query_sessions(&ctx, resumable, idle).map(|sessions| {
+                    let mut branches = HashMap::new();
+                    for session in &sessions {
+                        if let Some(cwd) = session.cwd.as_deref().filter(|cwd| !cwd.is_empty())
+                            && !branches.contains_key(cwd)
+                        {
+                            branches.insert(cwd.to_string(), git::branch(Path::new(cwd)));
+                        }
+                    }
+                    Refreshed {
+                        sessions,
+                        panes: host::list_panes(),
+                        processes: process::Table::snapshot(),
+                        branches,
+                    }
                 });
                 Fetched::Refresh { generation, result }
             }
@@ -500,6 +515,8 @@ struct App {
     /// Show tool calls and reasoning in conversation previews.
     show_details: bool,
     filter: String,
+    filter_query_source: String,
+    filter_query: pick::Query,
     input: Input,
     idle_enabled: bool,
     idle: Duration,
@@ -528,6 +545,7 @@ struct App {
     previews: HashMap<String, String>,
     transcript_previews: HashMap<transcript::Source, CachedTranscript>,
     gits: HashMap<String, CachedGit>,
+    branches: RefCell<HashMap<String, Option<String>>>,
 }
 
 impl App {
@@ -554,6 +572,8 @@ impl App {
             preview_maximized: false,
             show_details: false,
             filter: String::new(),
+            filter_query_source: String::new(),
+            filter_query: pick::Query::default(),
             input: Input::Normal,
             idle_enabled: false,
             idle: DEFAULT_IDLE,
@@ -581,14 +601,46 @@ impl App {
             previews: HashMap::new(),
             transcript_previews: HashMap::new(),
             gits: HashMap::new(),
+            branches: RefCell::new(HashMap::new()),
         }
     }
 
+    fn sync_filter_query(&mut self) {
+        self.filter_query_source.clone_from(&self.filter);
+        self.filter_query = pick::Query::from_str(&self.filter);
+    }
+
+    fn branch_matches(&self, cwd: &str, pred: &mut dyn FnMut(&str) -> bool) -> bool {
+        if let Some(cached) = self.branches.borrow().get(cwd) {
+            return cached.as_deref().is_some_and(pred);
+        }
+        if let Some(cached) = self.gits.get(cwd) {
+            return cached.branch.as_deref().is_some_and(pred);
+        }
+        let branch = git::branch(Path::new(cwd));
+        let matched = branch.as_deref().is_some_and(pred);
+        self.branches.borrow_mut().insert(cwd.to_string(), branch);
+        matched
+    }
+
     fn filtered(&self) -> Vec<&ListedSession> {
+        if self.filter.is_empty() {
+            return self.sessions.iter().collect();
+        }
+        let adhoc;
+        let query = if self.filter_query_source == self.filter {
+            &self.filter_query
+        } else {
+            adhoc = pick::Query::from_str(&self.filter);
+            &adhoc
+        };
+        if query.is_empty() {
+            return self.sessions.iter().collect();
+        }
         self.sessions
             .iter()
             .filter(|session| {
-                self.filter.is_empty() || pick::matches(session, std::slice::from_ref(&self.filter))
+                query.matches_with(session, |cwd, pred| self.branch_matches(cwd, pred))
             })
             .collect()
     }
@@ -819,6 +871,9 @@ impl App {
                         info: info.clone(),
                     },
                 );
+                self.branches
+                    .borrow_mut()
+                    .insert(cwd.clone(), branch.clone());
                 if generation != self.git_generation {
                     return;
                 }
@@ -839,6 +894,7 @@ impl App {
         self.panes = refreshed.panes;
         self.processes = refreshed.processes;
         self.sessions = refreshed.sessions;
+        *self.branches.borrow_mut() = refreshed.branches;
         sort_sessions(
             &mut self.sessions,
             self.sort,
@@ -1100,6 +1156,7 @@ impl App {
                     Effect::Quit
                 } else {
                     self.filter.clear();
+                    self.sync_filter_query();
                     self.clamp_selection();
                     self.update_selection();
                     Effect::None
@@ -1167,17 +1224,20 @@ impl App {
             KeyCode::Enter => self.input = Input::Normal,
             KeyCode::Esc => {
                 self.filter.clear();
+                self.sync_filter_query();
                 self.input = Input::Normal;
                 self.selected = 0;
                 self.update_selection();
             }
             KeyCode::Backspace => {
                 self.filter.pop();
+                self.sync_filter_query();
                 self.selected = 0;
                 self.update_selection();
             }
             KeyCode::Char(ch) => {
                 self.filter.push(ch);
+                self.sync_filter_query();
                 self.selected = 0;
                 self.update_selection();
             }

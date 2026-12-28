@@ -97,3 +97,25 @@ fn multi_enables_fzf_multi_select() {
     assert!(single.iter().any(|arg| arg == "+m"), "{single:?}");
     assert!(!single.iter().any(|arg| arg == "-q"), "{single:?}");
 }
+
+#[test]
+fn query_skips_branch_lookup_when_in_memory_fields_match() {
+    let target = session("claude", "Fix the parser", "/nonexistent/path");
+    let query = Query::from_str("CLAUDE parser");
+    let mut branch_calls = 0usize;
+    let matched = query.matches_with(&target, |_, _| {
+        branch_calls += 1;
+        false
+    });
+    assert!(matched);
+    assert_eq!(branch_calls, 0);
+
+    let branch_query = Query::from_str("claude feat/cache");
+    let matched = branch_query.matches_with(&target, |cwd, pred| {
+        branch_calls += 1;
+        assert_eq!(cwd, "/nonexistent/path");
+        pred("feat/cache-fix")
+    });
+    assert!(matched);
+    assert_eq!(branch_calls, 1);
+}

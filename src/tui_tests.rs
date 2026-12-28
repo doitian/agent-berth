@@ -36,6 +36,7 @@ fn refreshed(sessions: Vec<ListedSession>) -> Refreshed {
         sessions,
         panes: Vec::new(),
         processes: process::Table::default(),
+        branches: HashMap::new(),
     }
 }
 
@@ -387,6 +388,27 @@ fn slash_opens_filter_and_narrows_list() {
     app.handle_key(key(KeyCode::Enter));
     assert_eq!(app.input, Input::Normal);
     assert_eq!(app.filter, "codex");
+}
+
+#[test]
+fn filter_matches_cached_branches_without_filesystem_repo() {
+    let mut app = app_with_sessions();
+    app.sessions[0].cwd = Some("/nonexistent/repo-a".into());
+    app.sessions[1].cwd = Some("/nonexistent/repo-b".into());
+    app.branches
+        .borrow_mut()
+        .insert("/nonexistent/repo-a".into(), Some("feat/alpha".into()));
+    app.branches
+        .borrow_mut()
+        .insert("/nonexistent/repo-b".into(), Some("main".into()));
+
+    app.handle_key(char_key('/'));
+    for ch in "ALPHA".chars() {
+        app.handle_key(char_key(ch));
+    }
+    let filtered = app.filtered();
+    assert_eq!(filtered.len(), 1);
+    assert_eq!(filtered[0].session_id, "abc");
 }
 
 #[test]

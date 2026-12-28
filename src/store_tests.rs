@@ -1005,103 +1005,57 @@ fn closing_the_last_host_hides_its_sessions_for_good() {
 
 #[test]
 fn host_attribution_prefers_the_pane_showing_the_session_in_front() {
-    let session = |sid: &str| {
-        let mut session = plugin_session(sid);
-        attribute_host(
-            &mut session,
-            &[
-                SessionHost {
-                    provider: "opencode".into(),
-                    pid: 10,
-                    front: Some("a".into()),
-                    tabs: ["a".into(), "b".into()].into_iter().collect(),
-                    last_report_ms: 5,
-                },
-                SessionHost {
-                    provider: "opencode".into(),
-                    pid: 20,
-                    front: Some("b".into()),
-                    tabs: ["a".into(), "b".into()].into_iter().collect(),
-                    last_report_ms: 6,
-                },
-            ],
-        );
-        session
-    };
-    let a = session("a");
-    assert_eq!(a.pane_pid, Some(10));
-    assert!(a.front);
-    let b = session("b");
-    assert_eq!(b.pane_pid, Some(20));
-    assert!(b.front);
+    let hosts = [
+        SessionHost {
+            provider: "opencode",
+            pid: 10,
+            front: Some("a"),
+            tabs: ["a", "b"].into_iter().collect(),
+            last_report_ms: 5,
+        },
+        SessionHost {
+            provider: "opencode",
+            pid: 20,
+            front: Some("b"),
+            tabs: ["a", "b"].into_iter().collect(),
+            last_report_ms: 6,
+        },
+    ];
+    assert_eq!(attribute_host("opencode", "a", &hosts), (Some(10), true));
+    assert_eq!(attribute_host("opencode", "b", &hosts), (Some(20), true));
 
     // A session background in every host attaches to the most recent one
     // without claiming its content.
-    let mut c = plugin_session("c");
-    attribute_host(
-        &mut c,
-        &[
-            SessionHost {
-                provider: "opencode".into(),
-                pid: 10,
-                front: Some("a".into()),
-                tabs: ["a".into(), "c".into()].into_iter().collect(),
-                last_report_ms: 5,
-            },
-            SessionHost {
-                provider: "opencode".into(),
-                pid: 20,
-                front: Some("a".into()),
-                tabs: ["a".into(), "c".into()].into_iter().collect(),
-                last_report_ms: 6,
-            },
-        ],
+    let bg_hosts = [
+        SessionHost {
+            provider: "opencode",
+            pid: 10,
+            front: Some("a"),
+            tabs: ["a", "c"].into_iter().collect(),
+            last_report_ms: 5,
+        },
+        SessionHost {
+            provider: "opencode",
+            pid: 20,
+            front: Some("a"),
+            tabs: ["a", "c"].into_iter().collect(),
+            last_report_ms: 6,
+        },
+    ];
+    assert_eq!(
+        attribute_host("opencode", "c", &bg_hosts),
+        (Some(20), false)
     );
-    assert_eq!(c.pane_pid, Some(20));
-    assert!(!c.front);
 
     // Hosts for other providers or unknown sessions do not attribute.
-    let mut d = plugin_session("d");
-    attribute_host(
-        &mut d,
-        &[SessionHost {
-            provider: "pi".into(),
-            pid: 30,
-            front: Some("d".into()),
-            tabs: ["d".into()].into_iter().collect(),
-            last_report_ms: 5,
-        }],
-    );
-    assert_eq!(d.pane_pid, None);
-    assert!(!d.front);
-}
-
-fn plugin_session(sid: &str) -> ListedSession {
-    ListedSession {
-        provider: "opencode".into(),
-        session_id: sid.into(),
-        status: AgentStatus::Idle,
-        source: crate::status::Source::Cli,
-        cwd: Some("/work".into()),
-        cmdline: Vec::new(),
-        pid: Some(100),
-        created_ms: 0,
-        last_report_ms: 0,
-        kind: SessionKind::Plugin,
-        parent_id: None,
-        transcript_path: None,
-        exited: false,
-        title: None,
-        pane_pid: None,
-        front: false,
-        tabbed: false,
-        memo: None,
-        turns_started: 0,
-        turns_ended: 0,
-        delegator: None,
-        hidden: false,
-        connected: false,
-    }
+    let other_hosts = [SessionHost {
+        provider: "pi",
+        pid: 30,
+        front: Some("d"),
+        tabs: ["d"].into_iter().collect(),
+        last_report_ms: 5,
+    }];
+    assert_eq!(attribute_host("opencode", "d", &other_hosts), (None, false));
 }
 
 #[test]
