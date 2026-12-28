@@ -10,6 +10,8 @@ pub enum Request {
     Notify {
         provider: String,
         payload: Value,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        persistent: bool,
     },
     List {
         resumable: bool,

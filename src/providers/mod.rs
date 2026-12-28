@@ -13,9 +13,9 @@ use crate::store::ListedSession;
 use crate::transcript::{self, Conversation, Record};
 
 mod agy;
-mod claude;
+pub(crate) mod claude;
 mod codebuddy;
-mod codex;
+pub(crate) mod codex;
 mod dsh;
 mod grok;
 mod omp;
@@ -106,6 +106,12 @@ pub trait Integration {
     /// never ran.
     fn install_problem(&self, _ctx: &AppContext) -> Option<String> {
         None
+    }
+
+    /// True when the installed integration embeds `berth_bin` as a command to
+    /// spawn; false for socket-based plugins that talk directly over IPC.
+    fn uses_binary_path(&self) -> bool {
+        true
     }
 }
 
@@ -224,7 +230,7 @@ impl dyn Provider {
     }
 
     pub fn hooks_stale(&self, ctx: &AppContext) -> bool {
-        if !self.hooks_installed(ctx) {
+        if !self.uses_binary_path() || !self.hooks_installed(ctx) {
             return false;
         }
         let Ok(text) = fs::read_to_string(self.hook_path(ctx)) else {

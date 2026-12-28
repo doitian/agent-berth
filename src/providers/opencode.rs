@@ -79,6 +79,10 @@ impl Integration for Opencode {
     fn install_problem(&self, ctx: &Context) -> Option<String> {
         mismatch_detail(ctx, opencode_major()?)
     }
+
+    fn uses_binary_path(&self) -> bool {
+        false
+    }
 }
 
 impl Focus for Opencode {}
@@ -128,12 +132,12 @@ fn install_for(ctx: &Context, major: u32) -> Result<PathBuf> {
             &dir.join(V2_MANIFEST),
             include_str!("hooks/opencode-v2/package.json"),
         )?;
-        write_text(&dir.join(V2_ENTRY), &source_file(V2_ENTRY, ctx))?;
-        write_text(&dir.join(V2_TUI), &source_file(V2_TUI, ctx))?;
+        write_text(&dir.join(V2_ENTRY), source_file(V2_ENTRY))?;
+        write_text(&dir.join(V2_TUI), source_file(V2_TUI))?;
         Ok(dir.join(V2_ENTRY))
     } else {
         let dest = plugin_path(ctx, V1_PLUGIN);
-        write_text(&dest, &source_file("opencode.js", ctx))?;
+        write_text(&dest, source_file("opencode.js"))?;
         Ok(dest)
     }
 }
@@ -158,13 +162,10 @@ fn source_differs(ctx: &Context, major: u32) -> bool {
         file_differs(
             &dir.join(V2_MANIFEST),
             include_str!("hooks/opencode-v2/package.json"),
-        ) || file_differs(&dir.join(V2_ENTRY), &source_file(V2_ENTRY, ctx))
-            || file_differs(&dir.join(V2_TUI), &source_file(V2_TUI, ctx))
+        ) || file_differs(&dir.join(V2_ENTRY), source_file(V2_ENTRY))
+            || file_differs(&dir.join(V2_TUI), source_file(V2_TUI))
     } else {
-        file_differs(
-            &plugin_path(ctx, V1_PLUGIN),
-            &source_file("opencode.js", ctx),
-        )
+        file_differs(&plugin_path(ctx, V1_PLUGIN), source_file("opencode.js"))
     }
 }
 
@@ -189,16 +190,12 @@ fn plugin_path(ctx: &Context, name: &str) -> PathBuf {
     ctx.opencode_plugin_dir().join(name)
 }
 
-fn source_file(entry: &str, ctx: &Context) -> String {
-    let template = match entry {
+fn source_file(entry: &str) -> &'static str {
+    match entry {
         V2_ENTRY => include_str!("hooks/opencode-v2/index.js"),
         V2_TUI => include_str!("hooks/opencode-v2/tui.js"),
         _ => include_str!("hooks/opencode.js"),
-    };
-    template.replace(
-        "__AGENT_BERTH_BIN__",
-        &serde_json::to_string(&ctx.berth_bin.display().to_string()).unwrap(),
-    )
+    }
 }
 
 fn mismatch_detail(ctx: &Context, major: u32) -> Option<String> {
@@ -360,13 +357,12 @@ mod tests {
         assert_eq!(restored.file_name().unwrap(), "agent-berth.js");
         assert!(!v2.exists());
         assert!(!dir.exists());
-        let encoded = serde_json::to_string(&bin.display().to_string()).unwrap();
-        assert!(
-            std::fs::read_to_string(&restored)
-                .unwrap()
-                .contains(&encoded)
-        );
-        assert!(v2_text.contains(&encoded));
-        assert!(tui_text.contains(&encoded));
+        let restored_text = std::fs::read_to_string(&restored).unwrap();
+        assert!(restored_text.contains("node:net"));
+        assert!(restored_text.contains("provider: \"opencode\""));
+        assert!(v2_text.contains("node:net"));
+        assert!(v2_text.contains("provider: \"opencode\""));
+        assert!(tui_text.contains("node:net"));
+        assert!(tui_text.contains("provider: \"opencode\""));
     }
 }

@@ -29,6 +29,7 @@ clap = { version = "4", features = ["derive"] }
 ctrlc = { version = "3", features = ["termination"] }
 crossterm = "0.29"
 interprocess = "2"
+notify = "8"
 ratatui = { version = "0.30", default-features = false, features = ["crossterm", "unstable-rendered-line-info"] }
 redb = "4.3.0"
 ruzstd = "0.9"

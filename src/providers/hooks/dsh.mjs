@@ -1,14 +1,134 @@
-import { spawn } from "node:child_process"
-import { readFileSync } from "node:fs"
-
-const BERTH_BIN = __AGENT_BERTH_BIN__
+import { readFileSync, statSync, watch } from "node:fs"
+import { createConnection } from "node:net"
+import { tmpdir } from "node:os"
+import { dirname, join } from "node:path"
+import { fileURLToPath } from "node:url"
 
 // The json storage domain holding the archive set, beside this plugin's
 // directory in `$DSH_HOME`.
-const STORE = new URL("../storages/workspace.json", import.meta.url)
+const STORE_PATH = fileURLToPath(new URL("../storages/workspace.json", import.meta.url))
+const STORE_DIR = dirname(STORE_PATH)
 
-// The last archive set read from the store, so a torn read keeps it.
+// The last archive set read from the store, so a torn read keeps it, and its
+// stat metadata so unchanged files are not re-read or re-parsed.
 let lastStored = new Set()
+let cachedStat
+
+function endpoint() {
+  const override = process.env.AGENT_BERTH_SOCK
+  if (process.platform === "win32") {
+    const pipe = override || "agent-berth"
+    return pipe.startsWith("\\\\.\\pipe\\") ? pipe : `\\\\.\\pipe\\${pipe}`
+  }
+  if (override) return override
+  return join(process.env.XDG_RUNTIME_DIR || tmpdir(), "agent-berth.sock")
+}
+
+function createClient() {
+  const latest = new Map()
+  const sent = new Map()
+  const transient = new Set()
+  let socket
+  let connected = false
+  let closed = false
+  let retryTimer
+  let backoff = 250
+
+  function scheduleReconnect() {
+    if (closed || retryTimer !== undefined || latest.size === 0) return
+    retryTimer = setTimeout(() => {
+      retryTimer = undefined
+      connect()
+    }, backoff)
+    retryTimer.unref?.()
+    backoff = Math.min(backoff * 2, 30000)
+  }
+
+  function flushSocket() {
+    if (!connected || !socket) return
+    for (const [key, line] of [...latest]) {
+      if (sent.get(key) === line) continue
+      try {
+        socket.write(line)
+        sent.set(key, line)
+        if (transient.delete(key)) {
+          latest.delete(key)
+          sent.delete(key)
+        }
+      } catch {
+        break
+      }
+    }
+  }
+
+  function connect() {
+    if (closed || socket) return
+    if (retryTimer !== undefined) {
+      clearTimeout(retryTimer)
+      retryTimer = undefined
+    }
+    try {
+      const conn = createConnection(endpoint())
+      socket = conn
+      conn.unref?.()
+      conn.on("data", () => {})
+      conn.resume?.()
+      conn.on("connect", () => {
+        if (socket !== conn) return
+        connected = true
+        backoff = 250
+        flushSocket()
+      })
+      conn.on("error", () => {})
+      conn.on("close", () => {
+        if (socket !== conn) return
+        socket = undefined
+        connected = false
+        sent.clear()
+        scheduleReconnect()
+      })
+    } catch {
+      socket = undefined
+      connected = false
+      scheduleReconnect()
+    }
+  }
+
+  return {
+    send(payload, { once = false } = {}) {
+      if (closed) return
+      const delegator = process.env?.AGENT_BERTH_DELEGATOR
+      const body =
+        delegator && payload.delegator === undefined
+          ? { ...payload, delegator }
+          : payload
+      const key = String(body.id)
+      const line =
+        JSON.stringify({ op: "notify", provider: "dsh", payload: body, persistent: true }) + "\n"
+      if (once) transient.add(key)
+      else transient.delete(key)
+      if (!once && latest.get(key) === line && sent.get(key) === line) return
+      latest.set(key, line)
+      if (connected) flushSocket()
+      else connect()
+    },
+    close() {
+      closed = true
+      if (retryTimer !== undefined) {
+        clearTimeout(retryTimer)
+        retryTimer = undefined
+      }
+      if (socket) {
+        const conn = socket
+        const wasConnected = connected
+        socket = undefined
+        connected = false
+        if (wasConnected && typeof conn.end === "function") conn.end()
+        else conn.destroy?.()
+      }
+    },
+  }
+}
 
 // Written by `agent-berth setup` into $DSH_HOME and inserted by a row in
 // $DSH_HOME/cordis.patch.yml, so every booted profile reports its sessions.
@@ -17,10 +137,7 @@ let lastStored = new Set()
 
 export const name = "agent-berth"
 
-const HEARTBEAT_MS = 2000
 const DEBOUNCE_MS = 100
-// How many archived ids one flush asks berth to drop.
-const CLEAR_BATCH = 32
 
 // The events that change what berth shows; a session/event for anything else
 // is not worth reading the archive set for.
@@ -35,15 +152,17 @@ const REPORTED = new Set([
 export function apply(ctx) {
   // session id -> { busy, blocked: Set<request id>, title, cwd }
   const sessions = new Map()
-  // Archived ids whose idle row was already cleared, so the heartbeat reports
-  // the clear once instead of on every tick. A session that is reported again,
-  // including an archived one that is running or waiting, leaves the set.
+  // Archived ids whose idle row was already cleared, so a clear is reported
+  // once instead of repeatedly. A session that is reported again, including an
+  // archived one that is running or waiting, leaves the set.
   const cleared = new Set()
   // The app boots its profile in the Electron main process, which is what
   // separates a desktop session from one a terminal booted.
-  const desktop = process.type === "browser" || process.env.DSH_PROFILE === "desktop"
+  const desktop = process.type === "browser" || process.env?.DSH_PROFILE === "desktop"
+  const client = createClient()
   let debounce
-  let heartbeat
+  let storeWatcher
+  let parentWatcher
 
   function entry(id, session) {
     let state = sessions.get(id)
@@ -84,7 +203,7 @@ export function apply(ctx) {
 
   // Archived sessions stay open and keep their place in the session store — the
   // archive set is durable workspace state, not a session lifecycle event — so
-  // nothing disposes them. Read it on each flush to mirror what the app shows.
+  // nothing disposes them. Read it on events and fs changes to mirror the app.
   // Only the profiles with the workspace UI load that registry, so a terminal
   // profile reads the same set from the storage domain every profile shares.
   function archive() {
@@ -98,16 +217,35 @@ export function apply(ctx) {
   }
 
   function stored() {
+    let meta
     try {
-      const state = JSON.parse(readFileSync(STORE, "utf8"))
+      meta = statSync(STORE_PATH)
+    } catch (err) {
+      if (err?.code === "ENOENT") {
+        cachedStat = undefined
+        lastStored = new Set()
+        return []
+      }
+      return [...lastStored]
+    }
+    if (
+      cachedStat !== undefined &&
+      cachedStat.mtimeMs === meta.mtimeMs &&
+      cachedStat.size === meta.size
+    ) {
+      return [...lastStored]
+    }
+    try {
+      const state = JSON.parse(readFileSync(STORE_PATH, "utf8"))
       const ids = Array.isArray(state?.global?.archivedSessionIds)
         ? state.global.archivedSessionIds
         : []
       lastStored = new Set(ids)
+      cachedStat = { mtimeMs: meta.mtimeMs, size: meta.size }
       return ids
     } catch {
       // A write from the app can be caught mid-flight; keep the last set read
-      // whole instead of flashing every archived session back for a heartbeat.
+      // whole without updating cachedStat so the finished write is read next.
       return [...lastStored]
     }
   }
@@ -147,14 +285,10 @@ export function apply(ctx) {
     clearRows(hidden)
   }
 
-  // The archive set outlives any one process, so it drains a batch per flush
-  // rather than asking berth to drop everything ever archived at once. A clear
-  // is what removes the row a reporting pid would otherwise hold past the
-  // staleness window. A session currently reported as running or waiting is
-  // not cleared.
+  // Clear every archived session not currently running or waiting, once.
   function clearRows(hidden) {
-    const queue = [...hidden].filter((id) => !cleared.has(id) && !sessions.has(id))
-    for (const id of queue.slice(0, CLEAR_BATCH)) {
+    for (const id of hidden) {
+      if (cleared.has(id) || sessions.has(id)) continue
       cleared.add(id)
       report(id)
     }
@@ -163,33 +297,61 @@ export function apply(ctx) {
   // Without a state the report clears the session, which is how an archived
   // session's row goes away.
   function report(id, state) {
-    const body = JSON.stringify({
-      id,
-      pid: process.pid,
-      ...(state === undefined
-        ? { status: {} }
-        : {
-            cwd: state.cwd,
-            status: { [id]: state.busy ? "busy" : "idle" },
-            titles: state.title ? { [id]: state.title } : {},
-            blocking: state.blocked.size > 0 ? [id] : [],
-          }),
-      ...(desktop ? { source: "desktop" } : {}),
-    })
+    client.send(
+      {
+        id,
+        pid: process.pid,
+        ...(state === undefined
+          ? { status: {} }
+          : {
+              cwd: state.cwd,
+              status: { [id]: state.busy ? "busy" : "idle" },
+              titles: state.title ? { [id]: state.title } : {},
+              blocking: state.blocked.size > 0 ? [id] : [],
+            }),
+        ...(desktop ? { source: "desktop" } : {}),
+      },
+      { once: state === undefined },
+    )
+  }
+
+  function watchStore() {
+    if (storeWatcher) return
     try {
-      const child = spawn(BERTH_BIN, ["notify", "--provider", "dsh"], {
-        stdio: ["pipe", "ignore", "ignore"],
-        windowsHide: true,
+      storeWatcher = watch(STORE_DIR, { persistent: false }, (_event, filename) => {
+        if (!filename || String(filename) === "workspace.json") schedule()
       })
-      child.on("error", () => {})
-      child.stdin.on("error", () => {})
-      child.stdin.end(body)
-    } catch {}
+      storeWatcher.on?.("error", () => {})
+      if (parentWatcher) {
+        parentWatcher.close?.()
+        parentWatcher = undefined
+      }
+    } catch {
+      if (parentWatcher) return
+      try {
+        parentWatcher = watch(dirname(STORE_DIR), { persistent: false }, (_event, filename) => {
+          if (!filename || String(filename) === "storages") {
+            watchStore()
+            schedule()
+          }
+        })
+        parentWatcher.on?.("error", () => {})
+      } catch {}
+    }
   }
 
   ctx.on("session/event", (session, event) => {
     const id = session?.id
     if (typeof id !== "string" || !id) return
+    // A session opened or restored after plugin load needs its first report
+    // even if its initial event is not in REPORTED.
+    if (!sessions.has(id) && !cleared.has(id) && !REPORTED.has(event?.type)) {
+      if (!archive().has(id)) {
+        entry(id, session)
+        schedule()
+      }
+      return
+    }
     if (!REPORTED.has(event?.type)) return
     const data = event?.data ?? {}
     const state = entry(id, session)
@@ -229,8 +391,6 @@ export function apply(ctx) {
     schedule()
   })
 
-  // A disposed session's row has to be cleared the same way, because the
-  // reporting pid stays alive and holds the snapshot past the staleness window.
   ctx.on("session/disposed", (session) => {
     const id = session?.id
     if (typeof id !== "string" || !id) return
@@ -238,12 +398,22 @@ export function apply(ctx) {
     report(id)
   })
 
-  heartbeat = setInterval(flush, HEARTBEAT_MS)
-  heartbeat.unref?.()
+  for (const eventName of [
+    "session/created",
+    "session/opened",
+    "session/loaded",
+    "session/restored",
+  ]) {
+    ctx.on(eventName, () => schedule())
+  }
+
+  watchStore()
   schedule()
 
   ctx.effect(() => () => {
-    clearInterval(heartbeat)
+    storeWatcher?.close?.()
+    parentWatcher?.close?.()
     if (debounce !== undefined) clearTimeout(debounce)
+    client.close()
   }, "agent-berth session reporting")
 }

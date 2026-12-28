@@ -6,8 +6,7 @@ const source = readFileSync(
   new URL("../src/providers/hooks/omp.ts", import.meta.url),
   "utf8"
 )
-  .replace('import { spawn } from "node:child_process"', "")
-  .replace("__AGENT_BERTH_BIN__", '"agent-berth"')
+  .replace(/^import .*$/gm, "")
   .replace("export default", "return")
 
 function boot({
@@ -17,49 +16,87 @@ function boot({
   hasUI = true,
   entries = [],
   sessionName,
+  env = {},
 } = {}) {
+  const messages = []
   const reports = []
-  const spawns = []
+  const sockets = []
+  const timers = []
   const handlers = new Map()
+  let intervals = 0
   let currentId = sessionId
   let currentCwd = cwd
   let currentIdle = idle
   let currentHasUI = hasUI
   let currentEntries = entries
   let currentName = sessionName
-  let heartbeat
-  let cleared = 0
 
-  const spawn = (bin, args) => {
-    spawns.push({ bin, args })
-    return {
-      on() {},
-      stdin: {
-        on() {},
-        end(body) {
-          reports.push(JSON.parse(body))
-        },
+  const createConnection = (target) => {
+    const listeners = new Map()
+    const sock = {
+      target,
+      destroyed: false,
+      unreffed: false,
+      resumed: false,
+      unref() {
+        this.unreffed = true
+      },
+      resume() {
+        this.resumed = true
+      },
+      on(event, fn) {
+        if (!listeners.has(event)) listeners.set(event, [])
+        listeners.get(event).push(fn)
+      },
+      emit(event, ...args) {
+        for (const fn of listeners.get(event) ?? []) fn(...args)
+      },
+      write(chunk) {
+        for (const line of String(chunk).split("\n").filter(Boolean)) {
+          const msg = JSON.parse(line)
+          messages.push(msg)
+          reports.push(msg.payload)
+        }
+      },
+      destroy() {
+        this.destroyed = true
       },
     }
+    sockets.push(sock)
+    queueMicrotask(() => {
+      if (!sock.destroyed) sock.emit("connect")
+    })
+    return sock
   }
 
   const factory = new Function(
-    "spawn",
+    "createConnection",
+    "tmpdir",
+    "join",
     "setInterval",
     "clearInterval",
+    "setTimeout",
+    "clearTimeout",
     "process",
     `"use strict";\n${source}`
   )(
-    spawn,
-    (callback) => {
-      heartbeat = callback
+    createConnection,
+    () => "/tmp",
+    (...parts) => parts.join("/"),
+    () => {
+      intervals += 1
       return { unref() {} }
     },
-    () => {
-      cleared += 1
-      heartbeat = undefined
+    () => {},
+    (callback, delay) => {
+      const token = { callback, delay, cleared: false, unref() {} }
+      timers.push(token)
+      return token
     },
-    { pid: 7777, cwd: () => "/fallback" }
+    (token) => {
+      if (token) token.cleared = true
+    },
+    { pid: 7777, platform: "darwin", env, cwd: () => "/fallback" }
   )
 
   const api = {
@@ -91,13 +128,12 @@ function boot({
   }
 
   return {
+    messages,
     reports,
-    spawns,
-    get hasHeartbeat() {
-      return Boolean(heartbeat)
-    },
-    get clearedCount() {
-      return cleared
+    sockets,
+    timers,
+    get intervalCount() {
+      return intervals
     },
     setSession({ sessionId: nextId, cwd: nextCwd, idle: nextIdle, entries: nextEntries } = {}) {
       if (nextId !== undefined) currentId = nextId
@@ -116,28 +152,60 @@ function boot({
       for (const handler of handlers.get(name) ?? []) {
         await handler(event, ctx)
       }
+      await Promise.resolve()
     },
-    beat() {
-      heartbeat?.()
+    async disconnectAndReconnect() {
+      sockets.at(-1).emit("close")
+      const pending = timers.filter((t) => !t.cleared)
+      assert.equal(pending.length, 1)
+      pending[0].cleared = true
+      pending[0].callback()
+      await Promise.resolve()
     },
   }
 }
 
-test("spawns agent-berth notify for the omp provider", async () => {
+test("sends persistent notify over local socket with zero timers", async () => {
+  const app = boot({ env: { AGENT_BERTH_SOCK: "/run/test.sock", AGENT_BERTH_DELEGATOR: "boss12" } })
+  await app.emit("session_start", { type: "session_start" })
+  assert.equal(app.intervalCount, 0)
+  assert.equal(app.sockets.length, 1)
+  assert.equal(app.sockets[0].target, "/run/test.sock")
+  assert.equal(app.sockets[0].unreffed, true)
+  assert.equal(app.sockets[0].resumed, true)
+  assert.deepEqual(app.messages.at(-1), {
+    op: "notify",
+    provider: "omp",
+    persistent: true,
+    payload: {
+      id: "7777",
+      pid: 7777,
+      cwd: "/work",
+      status: {},
+      titles: {},
+      blocking: [],
+      delegator: "boss12",
+    },
+  })
+
+  // Unchanged state does not re-transmit.
+  const count = app.messages.length
+  await app.emit("session_start", { type: "session_start" })
+  assert.equal(app.messages.length, count)
+})
+
+test("reconnects and replays latest state after server restart", async () => {
   const app = boot()
   await app.emit("session_start", { type: "session_start" })
-  assert.equal(app.spawns.length, 1)
-  assert.deepEqual(app.spawns[0], {
-    bin: "agent-berth",
-    args: ["notify", "--provider", "omp"],
-  })
-  assert.deepEqual(app.reports.at(-1), {
-    id: "7777",
-    cwd: "/work",
-    status: {},
-    titles: {},
-    blocking: [],
-  })
+  await app.emit("agent_start", { type: "agent_start" })
+  assert.equal(app.sockets.length, 1)
+  assert.deepEqual(app.reports.at(-1).status, { "ses-main": "busy" })
+
+  const beforeReconnect = app.reports.length
+  await app.disconnectAndReconnect()
+  assert.equal(app.sockets.length, 2)
+  assert.equal(app.reports.length, beforeReconnect + 1)
+  assert.deepEqual(app.reports.at(-1).status, { "ses-main": "busy" })
 })
 
 test("agent_end with willContinue stays busy until terminal agent_end", async () => {
@@ -155,8 +223,6 @@ test("agent_end with willContinue stays busy until terminal agent_end", async ()
   const beforePause = app.reports.length
   await app.emit("agent_end", { type: "agent_end", messages: [], willContinue: true })
   assert.equal(app.reports.length, beforePause)
-  app.beat()
-  assert.deepEqual(app.reports.at(-1).status, { "ses-main": "busy" })
 
   await app.emit("agent_end", { type: "agent_end", messages: [] })
   assert.deepEqual(app.reports.at(-1).status, { "ses-main": "idle" })
@@ -168,7 +234,7 @@ test("ignores non-main subagent events across every handler", async () => {
   const subOnly = boot()
   await subOnly.emit("session_start", { type: "session_start" }, { sessionId: "ses-sub", agent: sub })
   await subOnly.emit("agent_start", { type: "agent_start" }, { sessionId: "ses-sub", agent: sub })
-  assert.equal(subOnly.hasHeartbeat, false)
+  assert.equal(subOnly.sockets.length, 0)
   assert.equal(subOnly.reports.length, 0)
 
   const app = boot()
@@ -201,10 +267,7 @@ test("ignores non-main subagent events across every handler", async () => {
   await app.emit("session_shutdown", { type: "session_shutdown" }, { sessionId: "ses-sub", agent: sub })
 
   assert.equal(app.reports.length, baseline)
-  assert.equal(app.hasHeartbeat, true)
-  app.beat()
-  assert.deepEqual(app.reports.at(-1).status, { "ses-main": "busy" })
-  assert.deepEqual(app.reports.at(-1).blocking, [])
+  assert.equal(app.sockets[0].destroyed, false)
 })
 
 test("tracks tool approvals, plan reviews, and interactive ask blockers", async () => {
@@ -283,7 +346,6 @@ test("terminal agent_end clears unanswered blockers while willContinue keeps the
     sessionId: "ses-main",
   })
   await app.emit("agent_end", { type: "agent_end", messages: [], willContinue: true })
-  app.beat()
   assert.deepEqual(app.reports.at(-1).blocking, ["ses-main"])
 
   await app.emit("agent_end", { type: "agent_end", messages: [] })
@@ -321,7 +383,7 @@ test("session_switch and fork session_branch clear blockers and prune previous s
   assert.deepEqual(rewound.reports.at(-1).status, { "ses-1": "idle" })
 })
 
-test("refreshes auto-generated and renamed session titles on flush", async () => {
+test("refreshes auto-generated and renamed session titles and closes socket on shutdown", async () => {
   const app = boot({
     entries: [{ message: { role: "user", content: [{ type: "text", text: "Initial message" }] } }],
   })
@@ -329,18 +391,17 @@ test("refreshes auto-generated and renamed session titles on flush", async () =>
   assert.equal(app.reports.at(-1).titles["ses-main"], "Initial message")
 
   app.setSessionName("Auto title")
-  app.beat()
+  await app.emit("session_info_changed", { type: "session_info_changed" })
   assert.equal(app.reports.at(-1).titles["ses-main"], "Auto title")
 
   app.setSessionName("Renamed title")
-  app.beat()
+  await app.emit("session_info_changed", { type: "session_info_changed" })
   assert.equal(app.reports.at(-1).titles["ses-main"], "Renamed title")
 
   app.setSessionName(undefined)
-  app.beat()
+  await app.emit("session_info_changed", { type: "session_info_changed" })
   assert.equal(app.reports.at(-1).titles["ses-main"], "Initial message")
 
   await app.emit("session_shutdown", { type: "session_shutdown" })
-  assert.equal(app.clearedCount, 1)
-  assert.equal(app.hasHeartbeat, false)
+  assert.equal(app.sockets[0].destroyed, true)
 })

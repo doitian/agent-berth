@@ -268,8 +268,11 @@ fn install_writes_the_plugin_once_and_uninstall_removes_it() {
     let dest = Dsh.install(&ctx).unwrap();
     assert_eq!(dest, ctx.dsh_home.join("agent-berth/plugin.mjs"));
     let plugin = std::fs::read_to_string(&dest).unwrap();
-    assert!(plugin.contains("notify\", \"--provider\", \"dsh\""));
-    assert!(!plugin.contains("__AGENT_BERTH_BIN__"));
+    assert!(plugin.contains("node:net"));
+    assert!(plugin.contains("provider: \"dsh\""));
+    assert!((&Dsh as &dyn Provider).hooks_installed(&ctx));
+    assert!(!(&Dsh as &dyn Provider).hooks_stale(&ctx));
+    assert!(!(&Dsh as &dyn Provider).hooks_outdated(&ctx));
 
     // Installing again replaces the block instead of appending a second one.
     Dsh.install(&ctx).unwrap();
