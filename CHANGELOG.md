@@ -2,6 +2,15 @@
 
 All notable changes to this project are documented in this file.
 
+## [4.5.0](https://github.com/doitian/agent-berth/releases/tag/v4.5.0) - 2026-12-28
+
+### Changed
+
+- Remove skill keeper notification workflow ([9129665](https://github.com/doitian/agent-berth/commit/91296653806f0ab81c2c46a5385727390b144168))
+- Rework server and plugins to eliminate idle polling (#15) ([850b630](https://github.com/doitian/agent-berth/commit/850b630b103996c3097f3cd805155fa3446aa614))
+- Rework IPC server, watch clients, and redb persistence to be event-driven (#16) ([6b70576](https://github.com/doitian/agent-berth/commit/6b705760e77af59259f985a6875b45a90834cb19))
+- Rework process, provider, store, TUI, and transcript hot paths (#17) ([e486371](https://github.com/doitian/agent-berth/commit/e4863719622a37ec63d3b4d38ca601875589af88))
+
 ## [4.4.1](https://github.com/doitian/agent-berth/releases/tag/v4.4.1) - 2026-12-22
 
 ### Fixed
