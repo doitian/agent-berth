@@ -128,6 +128,10 @@ impl TranscriptLog for Pi {
         };
         Some(record)
     }
+
+    fn record_id<'a>(&self, row: &'a Value) -> Option<&'a str> {
+        row["id"].as_str()
+    }
 }
 
 fn extension_source() -> &'static str {

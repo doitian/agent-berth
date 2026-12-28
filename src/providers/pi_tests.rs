@@ -44,3 +44,12 @@ fn other_titles_are_untouched() {
         "<skill name=\"\" location=\"/s\">body</skill>"
     );
 }
+
+#[test]
+fn record_id_uses_row_id() {
+    assert_eq!(
+        Pi.record_id(&serde_json::json!({"type":"message","id":"m1"})),
+        Some("m1")
+    );
+    assert_eq!(Pi.record_id(&serde_json::json!({"type":"message"})), None);
+}

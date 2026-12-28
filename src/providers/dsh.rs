@@ -244,6 +244,7 @@ impl TranscriptLog for Dsh {
 /// decoded frames span. A last frame still being written is left undecoded.
 fn decode_frames(bytes: &[u8], limit: usize) -> (Vec<u8>, usize) {
     let mut text = Vec::new();
+    let mut decoder = ruzstd::decoding::FrameDecoder::new();
     let mut done = 0;
     while done < bytes.len() && text.len() < limit {
         // Reading from the end of a log lands mid-frame; the first complete
@@ -255,11 +256,12 @@ fn decode_frames(bytes: &[u8], limit: usize) -> (Vec<u8>, usize) {
         };
         let start = done + at;
         let frame = &bytes[start..];
-        if let Some((decoded, len)) = decode_frame(frame) {
-            text.extend_from_slice(&decoded);
+        let before = text.len();
+        if let Some(len) = decode_frame(frame, &mut decoder, &mut text) {
             done = start + len;
             continue;
         }
+        text.truncate(before);
         // A frame that another one follows is corrupt and skipped; the last
         // one is still being written.
         match find_frame(&frame[MAGIC.len()..]) {
@@ -277,13 +279,16 @@ fn find_frame(bytes: &[u8]) -> Option<usize> {
     bytes.windows(MAGIC.len()).position(|word| word == MAGIC)
 }
 
-/// One whole frame's text and length, or `None` when it is truncated or
-/// corrupt, so a partial frame never contributes half a row.
-fn decode_frame(frame: &[u8]) -> Option<(Vec<u8>, usize)> {
-    let mut decoder = ruzstd::decoding::StreamingDecoder::new(frame).ok()?;
-    let mut text = Vec::new();
-    decoder.read_to_end(&mut text).ok()?;
-    Some((text, frame.len() - decoder.into_inner().len()))
+/// Decodes one whole frame into `out` and returns its compressed length, or
+/// `None` when truncated or corrupt so the caller can truncate `out` back.
+fn decode_frame(
+    frame: &[u8],
+    decoder: &mut ruzstd::decoding::FrameDecoder,
+    out: &mut Vec<u8>,
+) -> Option<usize> {
+    let mut stream = ruzstd::decoding::StreamingDecoder::new_with_decoder(frame, decoder).ok()?;
+    stream.read_to_end(out).ok()?;
+    Some(frame.len() - stream.into_inner().len())
 }
 
 struct ArchiveEntry {
